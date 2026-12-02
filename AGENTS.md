@@ -27,3 +27,4 @@ This project's build, test and lint commands are [yatr](https://github.com/cargo
 ## Lessons
 
 Notes from finished jobs, one line each, oldest first. Agents add one line at the end of a job and never repeat an existing line. At most 15 lines: when full, merge or replace the oldest. Format: `- YYYY-MM-DD: what went wrong, what was corrected, or what was faster.`
+- 2026-12-02: `Breakdown` is stored as serde JSON in `indexer_score_breakdown`; a new dimension needs a serde default, or every stored row fails to parse and the recommender silently falls back to the composite.

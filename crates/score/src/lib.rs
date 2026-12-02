@@ -1,4 +1,4 @@
-//! The composite indexer score: eleven dimensions, transparent weights, no black boxes.
+//! The composite indexer score: twelve dimensions, transparent weights, no black boxes.
 //!
 //! Ported from `src/lib/risk-score.ts` with the anchors unchanged, because the weights and
 //! thresholds are published on the dashboard and a silent drift between the two would make the
@@ -9,12 +9,13 @@
 //! - **Self-stake is scored on the absolute amount, not as a ratio of total stake.** Attracting
 //!   delegation is a sign of trust; scoring the ratio would punish an indexer for being popular.
 //! - **Taking everything is a deduction, not a disqualification.** A hundred-percent reward cut
-//!   zeroes delegatorCut (10) and delegatorAPY (8) and caps cutStability (6) at five. That is 24
-//!   points, so a flawless indexer taking the lot goes from 100 (A) to 76 (B): marked down and
-//!   still passing. The dashboard used to claim such an indexer "scores poorly"; it does not, and
-//!   the copy has been corrected rather than the weights. Whether 24 points is enough is an open
-//!   product question in kittiwake#14. The hard exclusion at a cut of 90% or more lives in the
-//!   one-click delegation filter, which is a different instrument from this one.
+//!   zeroes delegatorCut (8) and delegatorAPY (7) and caps cutStability (5) at five. That is 20
+//!   points, so a flawless indexer taking the lot goes from 100 to 80, still an A on the boundary.
+//!   Whether 20 points is enough is an open product question in kittiwake#14. The hard exclusion
+//!   at a cut of 90% or more lives in the one-click delegation filter, which is a different
+//!   instrument from this one.
+//! - **serviceQuality is the only dimension that measures serving.** It is the QoS job's
+//!   peer-relative `q_score`; every other dimension is delegation economics.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,17 @@ pub enum Reo {
     Ineligible,
     /// The oracle could not be read. Neither reward nor punish: a score is a claim about the
     /// indexer, and "we could not check" is a claim about us.
+    Unknown,
+}
+
+/// The QoS job's peer-relative quality score, as the refresh job found it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ServiceQuality {
+    /// `q_score`, 0 to 100.
+    Measured(f64),
+    /// The QoS data is fresh and this indexer served no measured queries.
+    Unmeasured,
+    /// The QoS data is missing or stale for everyone, so neutral, as with an unreadable oracle.
     Unknown,
 }
 
@@ -63,6 +75,13 @@ pub struct Breakdown {
     pub cut_stability: i32,
     pub delegation_trend: i32,
     pub data_service_diversity: i32,
+    /// Breakdowns stored before this dimension existed did not check it, so they read as neutral.
+    #[serde(default = "neutral")]
+    pub service_quality: i32,
+}
+
+fn neutral() -> i32 {
+    50
 }
 
 impl Breakdown {
@@ -85,6 +104,7 @@ impl Breakdown {
             "cutStability" => self.cut_stability,
             "dataServiceDiversity" => self.data_service_diversity,
             "delegationTrend" => self.delegation_trend,
+            "serviceQuality" => self.service_quality,
             _ => return None,
         })
     }
@@ -92,18 +112,19 @@ impl Breakdown {
 
 /// The published weights. They must sum to 100; a test below enforces it, because a weight added
 /// without adjusting the others would quietly rescale every score on the site.
-pub const WEIGHTS: [(&str, i32); 11] = [
-    ("reo", 20),
-    ("allocationEfficiency", 13),
-    ("selfStake", 12),
-    ("delegatorCut", 10),
-    ("overDelegation", 9),
-    ("transparency", 8),
-    ("delegatorAPY", 8),
-    ("queryVolume", 6),
-    ("cutStability", 6),
-    ("dataServiceDiversity", 5),
-    ("delegationTrend", 3),
+pub const WEIGHTS: [(&str, i32); 12] = [
+    ("reo", 16),
+    ("allocationEfficiency", 10),
+    ("selfStake", 10),
+    ("delegatorCut", 8),
+    ("overDelegation", 7),
+    ("transparency", 6),
+    ("delegatorAPY", 7),
+    ("queryVolume", 5),
+    ("cutStability", 5),
+    ("dataServiceDiversity", 4),
+    ("delegationTrend", 2),
+    ("serviceQuality", 20),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +165,7 @@ pub struct Input {
     pub rolling_apy_30d: Option<f64>,
     pub delegator_apr: f64,
     pub distinct_data_services: i64,
+    pub service_quality: ServiceQuality,
     /// Seconds since the epoch. Passed in rather than read, so the score is a pure function and a
     /// test can pin the clock.
     pub now: i64,
@@ -398,6 +420,15 @@ fn score_delegation_trend(net_flow_grt: f64, delegated_grt: f64) -> i32 {
     }
 }
 
+fn score_service_quality(q: ServiceQuality) -> i32 {
+    match q {
+        // NaN casts to 0.
+        ServiceQuality::Measured(q) => q.clamp(0.0, 100.0).round() as i32,
+        ServiceQuality::Unmeasured => 0,
+        ServiceQuality::Unknown => 50,
+    }
+}
+
 fn grade_from(score: i32) -> Grade {
     if score >= 80 {
         Grade::A
@@ -443,6 +474,7 @@ pub fn calculate(input: &Input) -> Score {
         delegation_trend: score_delegation_trend(input.net_flow_grt_7d, input.delegated_grt),
         delegator_apy: score_delegator_apy(input.rolling_apy_30d, input.delegator_apr),
         data_service_diversity: score_data_services(input.distinct_data_services),
+        service_quality: score_service_quality(input.service_quality),
     };
 
     let composite = weighted(&breakdown);
@@ -490,6 +522,7 @@ mod tests {
             rolling_apy_30d: None,
             delegator_apr: 7.0,
             distinct_data_services: 1,
+            service_quality: ServiceQuality::Unknown,
             now: NOW,
         }
     }
@@ -499,7 +532,7 @@ mod tests {
     #[test]
     fn the_weights_sum_to_one_hundred() {
         assert_eq!(WEIGHTS.iter().map(|(_, w)| w).sum::<i32>(), 100);
-        assert_eq!(WEIGHTS.len(), 11);
+        assert_eq!(WEIGHTS.len(), 12);
     }
 
     /// Every published weight names a dimension that exists. A key that resolved to nothing would
@@ -519,12 +552,14 @@ mod tests {
             cut_stability: 9,
             delegation_trend: 10,
             data_service_diversity: 11,
+            service_quality: 12,
         };
         for (key, _) in WEIGHTS {
             assert!(b.dimension(key).is_some(), "{key} names no dimension");
         }
         assert_eq!(b.dimension("selfStake"), Some(3));
         assert_eq!(b.dimension("self_stake"), None);
+        assert_eq!(b.dimension("serviceQuality"), Some(12));
     }
 
     #[test]
@@ -540,6 +575,7 @@ mod tests {
             delegator_apr: 25.0,
             distinct_data_services: 3,
             delegator_parameter_cooldown: 86_400,
+            service_quality: ServiceQuality::Measured(100.0),
             ..base()
         };
         let s = calculate(&input);
@@ -552,14 +588,14 @@ mod tests {
     ///
     /// The dashboard said "an operationally excellent indexer that takes 100% of rewards still
     /// scores poorly because delegators earn nothing". The arithmetic disagrees: cut is weighted
-    /// at ten and stability at six, so taking everything is a deduction rather than a
-    /// disqualification. The copy has been corrected in nuthatch-org/lodestar; see kittiwake#14.
+    /// at eight and stability at five, so taking everything is a deduction rather than a
+    /// disqualification. See kittiwake#14.
     ///
     /// This case is the `base()` fixture with the cut turned up, so it is a *good* indexer rather
-    /// than a flawless one: it also carries queryVolume 70, dataServiceDiversity 40 and a neutral
-    /// delegationTrend 50. It lands on **70, a B**. For what a genuinely flawless indexer scores
-    /// see `taking_everything_costs_a_flawless_indexer_twenty_four_points`, which is the number the
-    /// published copy quotes.
+    /// than a flawless one: it also carries queryVolume 70, dataServiceDiversity 40, a flat
+    /// delegationTrend 60 and a neutral serviceQuality 50. It lands on **66, a B**. For what a
+    /// genuinely flawless indexer scores see
+    /// `taking_everything_costs_a_flawless_indexer_twenty_points`.
     #[test]
     fn taking_everything_costs_a_good_indexer_the_grade_but_not_the_pass() {
         let greedy = Input {
@@ -577,7 +613,7 @@ mod tests {
             "a total cut caps stability rather than rewarding it"
         );
         assert_eq!(s.breakdown.delegator_apy, 0);
-        assert_eq!(s.composite, 70, "breakdown {:?}", s.breakdown);
+        assert_eq!(s.composite, 66, "breakdown {:?}", s.breakdown);
         assert_eq!(
             s.grade,
             Grade::B,
@@ -585,15 +621,15 @@ mod tests {
         );
     }
 
-    /// The number the published copy quotes: what a 100% cut costs an indexer that is otherwise
-    /// perfect. Same inputs as `a_perfect_indexer_scores_a_hundred`, cut turned up.
+    /// What a 100% cut costs an indexer that is otherwise perfect. Same inputs as
+    /// `a_perfect_indexer_scores_a_hundred`, cut turned up.
     ///
-    /// A flawless indexer scores 100 (A). Taking everything zeroes delegatorCut (10) and
-    /// delegatorAPY (8) and caps cutStability (6) at 5, which is 24 points, landing on **76, a B**.
-    /// The dashboard's README and the Score tooltip both quote 76; if this test moves, that copy is
-    /// wrong until it moves with it.
+    /// A flawless indexer scores 100 (A). Taking everything zeroes delegatorCut (8) and
+    /// delegatorAPY (7) and caps cutStability (5) at 5, which is 20 points (19.75 before rounding),
+    /// landing on **80, still an A**. The dashboard's README and the Score tooltip quote this
+    /// number; if this test moves, that copy is wrong until it moves with it.
     #[test]
-    fn taking_everything_costs_a_flawless_indexer_twenty_four_points() {
+    fn taking_everything_costs_a_flawless_indexer_twenty_points() {
         let flawless = Input {
             reo: Reo::Eligible,
             self_stake_grt: 20_000_000.0,
@@ -605,6 +641,7 @@ mod tests {
             delegator_apr: 25.0,
             distinct_data_services: 3,
             delegator_parameter_cooldown: 86_400,
+            service_quality: ServiceQuality::Measured(100.0),
             ..base()
         };
         let greedy = Input {
@@ -619,9 +656,9 @@ mod tests {
 
         assert_eq!(good.composite, 100);
         assert_eq!(good.grade, Grade::A);
-        assert_eq!(bad.composite, 76, "breakdown {:?}", bad.breakdown);
-        assert_eq!(bad.grade, Grade::B);
-        assert_eq!(good.composite - bad.composite, 24);
+        assert_eq!(bad.composite, 80, "breakdown {:?}", bad.breakdown);
+        assert_eq!(bad.grade, Grade::A);
+        assert_eq!(good.composite - bad.composite, 20);
     }
 
     /// Attracting delegation must not lower the self-stake score. Scoring the ratio would punish
@@ -656,6 +693,49 @@ mod tests {
         assert_eq!(score_reo(Reo::Unknown), 50);
         assert_eq!(score_reo(Reo::Eligible), 100);
         assert_eq!(score_reo(Reo::Ineligible), 0);
+    }
+
+    #[test]
+    fn service_quality_is_the_q_score_rounded_and_clamped() {
+        assert_eq!(score_service_quality(ServiceQuality::Measured(87.4)), 87);
+        assert_eq!(score_service_quality(ServiceQuality::Measured(87.5)), 88);
+        assert_eq!(score_service_quality(ServiceQuality::Measured(140.0)), 100);
+        assert_eq!(score_service_quality(ServiceQuality::Measured(-3.0)), 0);
+        assert_eq!(score_service_quality(ServiceQuality::Measured(f64::NAN)), 0);
+    }
+
+    #[test]
+    fn unreadable_qos_data_neither_rewards_nor_punishes() {
+        assert_eq!(score_service_quality(ServiceQuality::Unknown), 50);
+    }
+
+    /// Fresh data with no score for this indexer means it served nothing anyone measured.
+    #[test]
+    fn serving_no_measured_queries_scores_zero() {
+        assert_eq!(score_service_quality(ServiceQuality::Unmeasured), 0);
+        let served = calculate(&Input {
+            service_quality: ServiceQuality::Measured(100.0),
+            ..base()
+        });
+        let unknown = calculate(&Input {
+            service_quality: ServiceQuality::Unknown,
+            ..base()
+        });
+        let silent = calculate(&Input {
+            service_quality: ServiceQuality::Unmeasured,
+            ..base()
+        });
+        assert_eq!(served.composite - silent.composite, 20);
+        assert_eq!(served.composite - unknown.composite, 10);
+    }
+
+    /// A breakdown stored before serviceQuality existed reads back neutral, not as a zero.
+    #[test]
+    fn an_old_breakdown_reads_service_quality_as_neutral() {
+        let mut v = serde_json::to_value(Breakdown::default()).unwrap();
+        v.as_object_mut().unwrap().remove("service_quality");
+        let b: Breakdown = serde_json::from_value(v).unwrap();
+        assert_eq!(b.service_quality, 50);
     }
 
     #[test]
