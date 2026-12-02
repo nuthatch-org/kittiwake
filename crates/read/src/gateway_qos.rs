@@ -37,6 +37,7 @@ fn row(r: &GatewayIndexerDay) -> Value {
         "latency_mean_ms": num(r.latency_mean_ms),
         "lag_p95_seconds": num(r.lag_p95_seconds),
         "blocks_behind_mean": num(r.blocks_behind_mean),
+        "blocks_behind_median": num(r.blocks_behind_median),
         "fees_grt": num(r.fees_grt),
         "failure_counts": r.failure_counts,
     })

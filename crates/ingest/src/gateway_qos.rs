@@ -38,6 +38,11 @@ pub trait GatewayQosSource: Send + Sync {
     fn history_days(&self) -> i64;
     /// How far back per-deployment rows are read, which can cost a request per indexer per day.
     fn deployment_days(&self) -> i64;
+    /// How this source computes its figures. A stored day with a different one is read again, so a
+    /// change of method replaces days already marked final.
+    fn metrics_version(&self) -> Option<&'static str> {
+        None
+    }
     /// The pause between two reads, for a source that is somebody else's service.
     fn pace(&self) -> Duration {
         Duration::ZERO
@@ -51,11 +56,13 @@ pub trait GatewayQosSource: Send + Sync {
 }
 
 /// The days to read, each with whether its deployments are wanted: a day not stored, one its source
-/// may still change, and one inside the deployment window stored without them.
+/// may still change, one computed by an older method, and one inside the deployment window stored
+/// without them.
 pub fn days_to_read(
     today: i64,
     history_days: i64,
     deployment_days: i64,
+    version: Option<&str>,
     stored: &[GatewayDay],
 ) -> Vec<(i64, bool)> {
     (today - history_days..today)
@@ -63,7 +70,11 @@ pub fn days_to_read(
             let deployments = d >= today - deployment_days;
             match stored.iter().find(|s| s.day == d) {
                 None => Some((d, deployments)),
-                Some(s) if !s.meta.final_ || (deployments && !s.deployments_read) => {
+                Some(s)
+                    if !s.meta.final_
+                        || (deployments && !s.deployments_read)
+                        || (version.is_some() && s.meta.metrics_version.as_deref() != version) =>
+                {
                     Some((d, deployments))
                 }
                 Some(_) => None,
@@ -87,10 +98,15 @@ pub async fn ingest_source(
             .filter(|d| d.gateway == gateway)
             .collect();
     let mut rows = 0;
-    for (n, (day, deployments)) in
-        days_to_read(today, src.history_days(), src.deployment_days(), &stored)
-            .into_iter()
-            .enumerate()
+    for (n, (day, deployments)) in days_to_read(
+        today,
+        src.history_days(),
+        src.deployment_days(),
+        src.metrics_version(),
+        &stored,
+    )
+    .into_iter()
+    .enumerate()
     {
         if n > 0 {
             tokio::time::sleep(src.pace()).await;
@@ -272,6 +288,9 @@ impl GatewayQosSource for GraphOps {
     }
 }
 
+/// Bumped when the Foundation figures are computed differently, to recompute the stored days.
+const FOUNDATION_METRICS: &str = "oracle-lag-median-1";
+
 /// The Foundation's gateway, from the oracle days already stored.
 pub struct FoundationOracle {
     pub pool: Pool,
@@ -288,6 +307,9 @@ impl GatewayQosSource for FoundationOracle {
     fn deployment_days(&self) -> i64 {
         // Local rows, no requests: every day.
         GRAPHOPS_HISTORY_DAYS
+    }
+    fn metrics_version(&self) -> Option<&'static str> {
+        Some(FOUNDATION_METRICS)
     }
     fn day(&self, day: i64, deployments: bool) -> BoxFuture<'_, Result<SourceDay, IngestError>> {
         Box::pin(async move {
@@ -314,6 +336,7 @@ impl GatewayQosSource for FoundationOracle {
             Ok(SourceDay {
                 meta: GatewayDayMeta {
                     source: "qos_indexer_day".into(),
+                    metrics_version: Some(FOUNDATION_METRICS.into()),
                     // The oracle's own completeness lives in `qos_day`, as whether it settled.
                     final_: settled == Some(true),
                     ..Default::default()
@@ -361,7 +384,7 @@ mod tests {
     #[test]
     fn missing_and_unfinished_days_are_read_and_final_ones_are_not() {
         let today = 100;
-        let days: Vec<i64> = days_to_read(today, 5, 0, &[])
+        let days: Vec<i64> = days_to_read(today, 5, 0, None, &[])
             .into_iter()
             .map(|(d, _)| d)
             .collect();
@@ -374,7 +397,7 @@ mod tests {
             stored(99, false, false),
         ];
         assert_eq!(
-            days_to_read(today, 5, 0, &have),
+            days_to_read(today, 5, 0, None, &have),
             vec![(96, false), (99, false)]
         );
     }
@@ -382,12 +405,16 @@ mod tests {
     #[test]
     fn a_final_day_inside_the_deployment_window_is_read_once_more_for_its_deployments() {
         let have = [stored(98, true, false), stored(99, true, true)];
-        assert_eq!(days_to_read(100, 2, 2, &have), vec![(98, true)]);
+        assert_eq!(days_to_read(100, 2, 2, None, &have), vec![(98, true)]);
     }
 
     #[test]
     fn today_is_never_read_because_it_is_not_a_whole_day() {
-        assert!(!days_to_read(100, 28, 7, &[]).iter().any(|(d, _)| *d == 100));
+        assert!(
+            !days_to_read(100, 28, 7, None, &[])
+                .iter()
+                .any(|(d, _)| *d == 100)
+        );
     }
 
     #[test]
@@ -400,6 +427,18 @@ mod tests {
         assert_eq!((r.lag_p95_seconds, r.blocks_behind_mean), (Some(0.0), None));
         assert_eq!(r.failure_counts.unwrap()["http_status"], "1303");
         assert!(r.deployment.is_empty());
+    }
+
+    #[test]
+    fn a_final_day_from_an_older_method_is_read_again() {
+        let mut old = stored(98, true, true);
+        old.meta.metrics_version = Some("before".into());
+        let mut current = stored(99, true, true);
+        current.meta.metrics_version = Some("now".into());
+        assert_eq!(
+            days_to_read(100, 2, 2, Some("now"), &[old, current]),
+            vec![(98, true)]
+        );
     }
 
     #[test]
