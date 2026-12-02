@@ -673,6 +673,7 @@ CREATE TABLE IF NOT EXISTS gateway_indexer_qos_day (
   latency_mean_ms     DOUBLE PRECISION,
   lag_p95_seconds     DOUBLE PRECISION,
   blocks_behind_mean  DOUBLE PRECISION,
+  blocks_behind_median DOUBLE PRECISION,
   fees_grt            DOUBLE PRECISION,
   failure_counts      JSONB,
   PRIMARY KEY (gateway, indexer, day)
@@ -693,6 +694,7 @@ CREATE TABLE IF NOT EXISTS gateway_deployment_qos_day (
   latency_mean_ms     DOUBLE PRECISION,
   lag_p95_seconds     DOUBLE PRECISION,
   blocks_behind_mean  DOUBLE PRECISION,
+  blocks_behind_median DOUBLE PRECISION,
   fees_grt            DOUBLE PRECISION,
   failure_counts      JSONB,
   PRIMARY KEY (gateway, indexer, deployment, chain, day)

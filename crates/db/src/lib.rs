@@ -2122,8 +2122,8 @@ pub async fn ensure_gateway_qos_tables(pool: &Pool) -> Result<(), DbError> {
            attempts DOUBLE PRECISION NOT NULL, failed DOUBLE PRECISION, \
            acceptance_rate DOUBLE PRECISION, latency_p95_ms DOUBLE PRECISION, \
            latency_mean_ms DOUBLE PRECISION, lag_p95_seconds DOUBLE PRECISION, \
-           blocks_behind_mean DOUBLE PRECISION, fees_grt DOUBLE PRECISION, \
-           failure_counts JSONB, \
+           blocks_behind_mean DOUBLE PRECISION, blocks_behind_median DOUBLE PRECISION, \
+           fees_grt DOUBLE PRECISION, failure_counts JSONB, \
            PRIMARY KEY (gateway, indexer, day) )",
         "CREATE TABLE IF NOT EXISTS gateway_deployment_qos_day ( \
            gateway TEXT NOT NULL, indexer TEXT NOT NULL, deployment TEXT NOT NULL, \
@@ -2131,9 +2131,13 @@ pub async fn ensure_gateway_qos_tables(pool: &Pool) -> Result<(), DbError> {
            attempts DOUBLE PRECISION NOT NULL, failed DOUBLE PRECISION, \
            acceptance_rate DOUBLE PRECISION, latency_p95_ms DOUBLE PRECISION, \
            latency_mean_ms DOUBLE PRECISION, lag_p95_seconds DOUBLE PRECISION, \
-           blocks_behind_mean DOUBLE PRECISION, fees_grt DOUBLE PRECISION, \
-           failure_counts JSONB, \
+           blocks_behind_mean DOUBLE PRECISION, blocks_behind_median DOUBLE PRECISION, \
+           fees_grt DOUBLE PRECISION, failure_counts JSONB, \
            PRIMARY KEY (gateway, indexer, deployment, chain, day) )",
+        "ALTER TABLE gateway_indexer_qos_day \
+           ADD COLUMN IF NOT EXISTS blocks_behind_median DOUBLE PRECISION",
+        "ALTER TABLE gateway_deployment_qos_day \
+           ADD COLUMN IF NOT EXISTS blocks_behind_median DOUBLE PRECISION",
         "CREATE INDEX IF NOT EXISTS gateway_indexer_qos_day_indexer \
            ON gateway_indexer_qos_day (indexer, day)",
         "CREATE TABLE IF NOT EXISTS gateway_document ( \
@@ -2166,6 +2170,8 @@ pub struct GatewayIndexerDay {
     pub latency_mean_ms: Option<f64>,
     pub lag_p95_seconds: Option<f64>,
     pub blocks_behind_mean: Option<f64>,
+    /// Query-weighted median across the indexer's allocations, where a source gives per-allocation lag.
+    pub blocks_behind_median: Option<f64>,
     pub fees_grt: Option<f64>,
     /// Failures by class, keyed as the source names them.
     pub failure_counts: Option<serde_json::Value>,
@@ -2208,20 +2214,22 @@ async fn insert_gateway_rows(
         GatewayTable::Indexer => {
             "INSERT INTO gateway_indexer_qos_day (gateway, indexer, day, attempts, failed, \
              acceptance_rate, latency_p95_ms, latency_mean_ms, lag_p95_seconds, \
-             blocks_behind_mean, fees_grt, failure_counts) \
-             SELECT $1, i, $2::date, a, f, r, lp, lm, lag, bb, fee, fc \
+             blocks_behind_mean, blocks_behind_median, fees_grt, failure_counts) \
+             SELECT $1, i, $2::date, a, f, r, lp, lm, lag, bb, bm, fee, fc \
              FROM UNNEST($3::text[], $4::float8[], $5::float8[], $6::float8[], $7::float8[], \
-             $8::float8[], $9::float8[], $10::float8[], $11::float8[], $12::jsonb[], \
-             $13::text[], $14::text[]) AS t(i, a, f, r, lp, lm, lag, bb, fee, fc, d, c)"
+             $8::float8[], $9::float8[], $10::float8[], $11::float8[], $12::float8[], \
+             $13::jsonb[], $14::text[], $15::text[]) \
+             AS t(i, a, f, r, lp, lm, lag, bb, bm, fee, fc, d, c)"
         }
         GatewayTable::Deployment => {
             "INSERT INTO gateway_deployment_qos_day (gateway, indexer, deployment, chain, day, \
              attempts, failed, acceptance_rate, latency_p95_ms, latency_mean_ms, lag_p95_seconds, \
-             blocks_behind_mean, fees_grt, failure_counts) \
-             SELECT $1, i, d, c, $2::date, a, f, r, lp, lm, lag, bb, fee, fc \
+             blocks_behind_mean, blocks_behind_median, fees_grt, failure_counts) \
+             SELECT $1, i, d, c, $2::date, a, f, r, lp, lm, lag, bb, bm, fee, fc \
              FROM UNNEST($3::text[], $4::float8[], $5::float8[], $6::float8[], $7::float8[], \
-             $8::float8[], $9::float8[], $10::float8[], $11::float8[], $12::jsonb[], \
-             $13::text[], $14::text[]) AS t(i, a, f, r, lp, lm, lag, bb, fee, fc, d, c)"
+             $8::float8[], $9::float8[], $10::float8[], $11::float8[], $12::float8[], \
+             $13::jsonb[], $14::text[], $15::text[]) \
+             AS t(i, a, f, r, lp, lm, lag, bb, bm, fee, fc, d, c)"
         }
     };
     Ok(sqlx::query(sql)
@@ -2237,6 +2245,11 @@ async fn insert_gateway_rows(
         .bind(
             rows.iter()
                 .map(|r| r.blocks_behind_mean)
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            rows.iter()
+                .map(|r| r.blocks_behind_median)
                 .collect::<Vec<_>>(),
         )
         .bind(rows.iter().map(|r| r.fees_grt).collect::<Vec<_>>())
@@ -2381,6 +2394,7 @@ struct GatewayIndexerDayRow {
     latency_mean_ms: Option<f64>,
     lag_p95_seconds: Option<f64>,
     blocks_behind_mean: Option<f64>,
+    blocks_behind_median: Option<f64>,
     fees_grt: Option<f64>,
     failure_counts: Option<serde_json::Value>,
 }
@@ -2400,6 +2414,7 @@ impl From<GatewayIndexerDayRow> for GatewayIndexerDay {
             latency_mean_ms: r.latency_mean_ms,
             lag_p95_seconds: r.lag_p95_seconds,
             blocks_behind_mean: r.blocks_behind_mean,
+            blocks_behind_median: r.blocks_behind_median,
             fees_grt: r.fees_grt,
             failure_counts: r.failure_counts,
         }
@@ -2410,7 +2425,7 @@ macro_rules! gateway_indexer_day_columns {
     () => {
         "SELECT gateway, indexer, '' AS deployment, '' AS chain, day, attempts, failed, \
          acceptance_rate, latency_p95_ms, latency_mean_ms, lag_p95_seconds, blocks_behind_mean, \
-         fees_grt, failure_counts FROM gateway_indexer_qos_day "
+         blocks_behind_median, fees_grt, failure_counts FROM gateway_indexer_qos_day "
     };
 }
 
@@ -2422,8 +2437,8 @@ pub async fn gateway_deployment_day(
 ) -> Result<Vec<GatewayIndexerDay>, DbError> {
     let rows = sqlx::query_as::<_, GatewayIndexerDayRow>(
         "SELECT gateway, indexer, deployment, chain, day, attempts, failed, acceptance_rate, \
-         latency_p95_ms, latency_mean_ms, lag_p95_seconds, blocks_behind_mean, fees_grt, \
-         failure_counts FROM gateway_deployment_qos_day WHERE indexer = $1 AND day = $2 \
+         latency_p95_ms, latency_mean_ms, lag_p95_seconds, blocks_behind_mean, \
+         blocks_behind_median, fees_grt, failure_counts FROM gateway_deployment_qos_day WHERE indexer = $1 AND day = $2 \
          ORDER BY gateway, attempts DESC, deployment",
     )
     .bind(indexer)
@@ -2471,7 +2486,6 @@ struct OracleDayRow {
     num_200: Option<f64>,
     success_rate: Option<f64>,
     latency_ms: Option<f64>,
-    blocks_behind: Option<f64>,
     total_query_fees: f64,
 }
 
@@ -2485,15 +2499,29 @@ pub async fn foundation_oracle_day(
     day: i64,
 ) -> Result<Vec<GatewayIndexerDay>, DbError> {
     let rows = sqlx::query_as::<_, OracleDayRow>(
-        "SELECT indexer, query_count, num_200, success_rate, latency_ms, blocks_behind, \
-         total_query_fees FROM qos_indexer_day WHERE day = $1 ORDER BY indexer",
+        "SELECT indexer, query_count, num_200, success_rate, latency_ms, total_query_fees \
+         FROM qos_indexer_day WHERE day = $1 ORDER BY indexer",
     )
     .bind(qos_date(day))
     .fetch_all(pool)
     .await?;
+    let lags = sqlx::query_as::<_, (String, f64, f64)>(
+        "SELECT indexer, blocks_behind, query_count FROM qos_allocation_day \
+         WHERE day = $1 AND blocks_behind IS NOT NULL AND query_count > 0",
+    )
+    .bind(qos_date(day))
+    .fetch_all(pool)
+    .await?;
+    let mut by_indexer: std::collections::HashMap<String, Vec<(f64, f64)>> = Default::default();
+    for (indexer, lag, queries) in lags {
+        by_indexer.entry(indexer).or_default().push((lag, queries));
+    }
     Ok(rows
         .into_iter()
         .map(|r| GatewayIndexerDay {
+            blocks_behind_median: by_indexer
+                .get_mut(&r.indexer)
+                .and_then(|v| weighted_median(v)),
             indexer: r.indexer,
             day,
             attempts: r.query_count,
@@ -2502,11 +2530,53 @@ pub async fn foundation_oracle_day(
             latency_p95_ms: None,
             latency_mean_ms: r.latency_ms,
             lag_p95_seconds: None,
-            blocks_behind_mean: r.blocks_behind,
+            // The oracle's own figure is a mean over every allocation, which one stuck deployment
+            // millions of blocks behind can carry by itself; the median above is served instead.
+            blocks_behind_mean: None,
             fees_grt: Some(r.total_query_fees),
             ..Default::default()
         })
         .collect())
+}
+
+/// The value at which half the weight lies on either side. `None` when there is no weight.
+pub fn weighted_median(values: &mut [(f64, f64)]) -> Option<f64> {
+    values.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: f64 = values.iter().map(|(_, w)| w).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mut seen = 0.0;
+    for (v, w) in values.iter() {
+        seen += w;
+        if seen >= total / 2.0 {
+            return Some(*v);
+        }
+    }
+    values.last().map(|(v, _)| *v)
+}
+
+#[cfg(test)]
+mod weighted_median_tests {
+    use super::weighted_median;
+
+    #[test]
+    fn a_stuck_deployment_with_a_tenth_of_the_queries_does_not_move_it() {
+        let mut v = vec![(5_000_000.0, 10.0), (20.0, 50.0), (40.0, 40.0)];
+        assert_eq!(weighted_median(&mut v), Some(20.0));
+    }
+
+    #[test]
+    fn it_follows_the_queries_not_the_allocation_count() {
+        let mut v = vec![(1.0, 1.0), (2.0, 1.0), (900.0, 98.0)];
+        assert_eq!(weighted_median(&mut v), Some(900.0));
+    }
+
+    #[test]
+    fn no_weight_is_no_answer() {
+        assert_eq!(weighted_median(&mut []), None);
+        assert_eq!(weighted_median(&mut [(3.0, 0.0)]), None);
+    }
 }
 
 /// The oracle's deployments for one day, from `qos_allocation_day`. The oracle can carry more than
@@ -3515,7 +3585,9 @@ mod postgres_tests {
         let o = oracle.iter().find(|r| r.indexer == indexer).unwrap();
         assert_eq!(o.failed, Some(10.0));
         assert_eq!((o.latency_mean_ms, o.latency_p95_ms), (Some(250.0), None));
-        assert_eq!((o.blocks_behind_mean, o.lag_p95_seconds), (Some(3.0), None));
+        // The oracle's mean lag is never passed on; with no allocation lags there is no median.
+        assert_eq!((o.blocks_behind_mean, o.blocks_behind_median), (None, None));
+        assert_eq!(o.lag_p95_seconds, None);
 
         for (gateway, q, lat) in [("0xg1", 30.0, 100.0), ("0xg2", 10.0, 500.0)] {
             sqlx::query(
@@ -3538,6 +3610,25 @@ mod postgres_tests {
         assert_eq!((d.attempts, d.failed), (40.0, Some(0.0)));
         assert_eq!(d.latency_mean_ms, Some(200.0));
         assert_eq!(d.blocks_behind_mean, None);
+
+        for (deployment, q, lag) in [("QmStuck", 10.0, 5_000_000.0), ("QmLive", 90.0, 20.0)] {
+            sqlx::query(
+                "INSERT INTO qos_allocation_day (indexer, deployment, chain, gateway, day, \
+                 query_count, num_200, latency_ms, blocks_behind, total_query_fees, buckets) \
+                 VALUES ($1, $2, 'mainnet', '0xg1', $3, $4, $4, 100, $5, 0.1, 1)",
+            )
+            .bind(&indexer)
+            .bind(deployment)
+            .bind(qos_date(day))
+            .bind(q)
+            .bind(lag)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let oracle = foundation_oracle_day(&pool, day).await.unwrap();
+        let o = oracle.iter().find(|r| r.indexer == indexer).unwrap();
+        assert_eq!(o.blocks_behind_median, Some(20.0));
         assert_eq!(qos_day_settled(&pool, 1).await.unwrap(), None);
 
         write_gateway_document(
