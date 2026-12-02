@@ -13,7 +13,8 @@ pub struct Gateway {
     pub name: &'static str,
     /// Lowercase, as the nest returns payers.
     pub senders: &'static [&'static str],
-    pub aggregator: &'static str,
+    /// `None` where the operator has not published one.
+    pub aggregator: Option<&'static str>,
     /// The gateway's own page for one indexer, `{indexer}` standing for the address.
     pub indexer_page: Option<&'static str>,
     /// The selection rules the gateway publishes, in its words.
@@ -29,10 +30,10 @@ pub const GATEWAYS: &[Gateway] = &[
             "0x6aa2ace7ec77c06c1dab1b0afac9d56d9c9d0e50",
             "0xdde4cffd3d9052a9cb618fc05a1cd02be1f2f467",
         ],
-        aggregator: "https://tap-aggregator.network.thegraph.com",
+        aggregator: Some("https://tap-aggregator.network.thegraph.com"),
         indexer_page: None,
         requirements: &[],
-        source: "https://thegraph.com/docs/en/indexing/tap/",
+        source: "https://thegraph.com/docs/en/gateways/subgraphs/supply-side/overview/",
     },
     Gateway {
         id: "graphops",
@@ -42,7 +43,7 @@ pub const GATEWAYS: &[Gateway] = &[
             "0xd46b87020ab3e8b4e5a64ec7c0e3496142c5ca1b",
             "0x382411de4eaed896e289e6b57b3f48a766980e1f",
         ],
-        aggregator: "https://tap-aggregator-arbitrum-one.graphops.xyz",
+        aggregator: Some("https://tap-aggregator-arbitrum-one.graphops.xyz"),
         indexer_page: Some("https://indexer-portal.graphops.xyz/indexers/{indexer}"),
         requirements: &[
             "indexer-service 1.7.0 or newer, with /version and /status reachable",
@@ -50,6 +51,18 @@ pub const GATEWAYS: &[Gateway] = &[
             "no more than 30 minutes behind chain head for latest-data queries",
         ],
         source: "https://indexer-portal.graphops.xyz/setup",
+    },
+    Gateway {
+        id: "lodestar",
+        name: "Lodestar",
+        senders: &[
+            "0x7d14ae5f20cc2f6421317386aa8e79e8728353d9",
+            "0xb70781305939a39e74aa918416df1b893e1bd904",
+        ],
+        aggregator: None,
+        indexer_page: None,
+        requirements: &[],
+        source: "https://github.com/nuthatch-org/gib",
     },
 ];
 
@@ -377,7 +390,7 @@ mod tests {
             .iter()
             .map(|g| g["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["foundation", "graphops", "other"]);
+        assert_eq!(ids, ["foundation", "graphops", "lodestar", "other"]);
         assert_eq!(gw(&v, "other")["feesWei"], "9");
         assert_eq!(gw(&v, "graphops")["feesWei"], "0");
         let quiet = network(&[], &[], &[], NOW, 1);
