@@ -252,6 +252,7 @@ pub async fn refresh(
     };
     let _ = oracle;
     let names = known_names(pool).await;
+    let qos = qos_quality(pool).await;
 
     let mut rows = Vec::with_capacity(indexers.rows.len());
     let mut apys: Vec<(String, Option<f64>, Option<f64>)> = Vec::with_capacity(indexers.rows.len());
@@ -359,6 +360,7 @@ pub async fn refresh(
             rolling_apy_30d: rolling,
             delegator_apr: apr.apr,
             distinct_data_services: services_by_indexer.get(&id).copied().unwrap_or(0),
+            service_quality: service_quality(qos.as_ref(), &id),
             now,
         });
         if let Ok(b) = serde_json::to_value(score.breakdown) {
@@ -486,6 +488,42 @@ async fn known_names(pool: &Pool) -> HashMap<String, (Option<String>, Option<Str
             tracing::warn!("indexer names unreadable, scoring without them: {e}");
             HashMap::new()
         }
+    }
+}
+
+/// The QoS job replaces the whole table each run, so rows this old mean the job has stopped.
+const QOS_QUALITY_SQL: &str = "SELECT indexer_address, q_score FROM indexer_qos_quality \
+     WHERE day >= CURRENT_DATE - 3";
+
+/// Each indexer's latest `q_score`, or `None` when there is no fresh QoS data for anyone.
+async fn qos_quality(pool: &Pool) -> Option<HashMap<String, f64>> {
+    match sqlx::query_as::<_, (String, f64)>(QOS_QUALITY_SQL)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) if rows.is_empty() => {
+            tracing::warn!("no QoS quality scores within three days; serviceQuality is neutral");
+            None
+        }
+        Ok(rows) => Some(
+            rows.into_iter()
+                .map(|(a, q)| (a.to_lowercase(), q))
+                .collect(),
+        ),
+        Err(e) => {
+            tracing::warn!("QoS quality scores unreadable, serviceQuality is neutral: {e}");
+            None
+        }
+    }
+}
+
+fn service_quality(qos: Option<&HashMap<String, f64>>, id: &str) -> sc::ServiceQuality {
+    match qos {
+        None => sc::ServiceQuality::Unknown,
+        Some(scores) => match scores.get(id) {
+            Some(q) => sc::ServiceQuality::Measured(*q),
+            None => sc::ServiceQuality::Unmeasured,
+        },
     }
 }
 
@@ -741,6 +779,20 @@ mod tests {
         assert_eq!(transparency(Some(&default_only)), (false, true));
         assert_eq!(transparency(Some(&(None, None))), (false, false));
         assert_eq!(transparency(None), (false, false));
+    }
+
+    #[test]
+    fn service_quality_tells_missing_data_from_an_unmeasured_indexer() {
+        let fresh = HashMap::from([("0xaa".to_string(), 91.6)]);
+        assert_eq!(
+            service_quality(Some(&fresh), "0xaa"),
+            sc::ServiceQuality::Measured(91.6)
+        );
+        assert_eq!(
+            service_quality(Some(&fresh), "0xbb"),
+            sc::ServiceQuality::Unmeasured
+        );
+        assert_eq!(service_quality(None, "0xaa"), sc::ServiceQuality::Unknown);
     }
 
     /// A row carrying only the two fields the trail compares. Everything else is inert here.

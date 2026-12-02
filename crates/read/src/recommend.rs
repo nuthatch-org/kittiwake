@@ -206,6 +206,7 @@ fn reason_for(row: &EnrichedIndexer, dim: &str) -> Option<String> {
             }
         }
         "allocationEfficiency" => "High allocation efficiency".into(),
+        "serviceQuality" => format!("QoS quality {}/100", to_fixed(row.q_score?, 0)),
         "transparency" => match &row.ens_name {
             Some(ens) => format!("ENS: {ens}"),
             None => "Verified identity".into(),
@@ -538,7 +539,7 @@ mod tests {
         let get = |key: &str| w.iter().find(|(k, _)| *k == key).unwrap().1;
         assert_eq!(get("delegatorAPY"), 0.0);
         assert_eq!(get("delegatorCut"), 0.0);
-        assert!(get("reo") > 20.0, "reo was {}", get("reo"));
+        assert!(get("reo") > 16.0, "reo was {}", get("reo"));
     }
 
     /// The one that decides who gets recommended. Our column is a percentage and the filter is in
@@ -594,6 +595,7 @@ mod tests {
             reo: 100,
             allocation_efficiency: 40,
             delegator_apy: 70,
+            service_quality: 88,
             ..Breakdown::default()
         };
         let mut r = row("0xaa");
@@ -604,6 +606,7 @@ mod tests {
         let value = legacy_indexer(&r);
         assert_eq!(value["scoreBreakdown"]["allocationEfficiency"], 40);
         assert_eq!(value["scoreBreakdown"]["delegatorAPY"], 70);
+        assert_eq!(value["scoreBreakdown"]["serviceQuality"], 88);
     }
 
     /// The path that comes alive when the breakdown is stored: the sliders reorder the answer.
@@ -658,6 +661,20 @@ mod tests {
                 "1.5M GRT self-staked",
             ]
         );
+    }
+
+    #[test]
+    fn service_quality_is_named_with_the_q_score_behind_it() {
+        let b = Breakdown {
+            reo: 100,
+            service_quality: 92,
+            ..Breakdown::default()
+        };
+        let mut r = row("0xaa");
+        r.q_score = Some(91.6);
+        let said = reasons(&r, Some(&b), &weights(&Prefs::default()));
+        assert_eq!(said[0], "QoS quality 92/100");
+        assert_eq!(said[1], "REO eligible");
     }
 
     /// The tie that Rust and JavaScript disagree about. `32.25` renders as `32.3` on the

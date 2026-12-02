@@ -48,7 +48,7 @@ Working, tested, and exercised end to end against a stand-in nest:
 | Postgres pool and `cron_runs` writer | `db` | done |
 | Ingest jobs: epochs, delegations, allocations, disputes, network snapshot | `ingest` | done; RAV and the chain-dependent jobs remain |
 | SSRF guard, with the DNS-rebinding check | `ssrf` | done |
-| The eleven-dimension composite score | `score` | done |
+| The twelve-dimension composite score | `score` | done |
 | Chain reads: the eligibility oracle, GRT supply | `chain` | done |
 | Price, TVL, and probing an indexer's own status endpoint | `ext` | done |
 | Delegator APR, realised return, pool exchange rate, capacity | `rewards` | done |
