@@ -9,13 +9,14 @@
 //! - **Self-stake is scored on the absolute amount, not as a ratio of total stake.** Attracting
 //!   delegation is a sign of trust; scoring the ratio would punish an indexer for being popular.
 //! - **Taking everything is a deduction, not a disqualification.** A hundred-percent reward cut
-//!   zeroes delegatorCut (8) and delegatorAPY (7) and caps cutStability (5) at five. That is 20
-//!   points, so a flawless indexer taking the lot goes from 100 to 80, still an A on the boundary.
-//!   Whether 20 points is enough is an open product question in kittiwake#14. The hard exclusion
+//!   zeroes delegatorCut (4) and delegatorAPY (3) and caps cutStability (2) at five. That is 9
+//!   points, so a flawless indexer taking the lot goes from 100 to 91. The score is operator-first
+//!   since 2026-12-02: delegator economics carry 12 of the 100 points, because the network no
+//!   longer centres on delegation. See kittiwake#14. The hard exclusion
 //!   at a cut of 90% or more lives in the one-click delegation filter, which is a different
 //!   instrument from this one.
 //! - **serviceQuality is the only dimension that measures serving.** It is the QoS job's
-//!   peer-relative `q_score`; every other dimension is delegation economics.
+//!   peer-relative `q_score`, and the heaviest weight.
 
 use serde::{Deserialize, Serialize};
 
@@ -114,17 +115,17 @@ impl Breakdown {
 /// without adjusting the others would quietly rescale every score on the site.
 pub const WEIGHTS: [(&str, i32); 12] = [
     ("reo", 16),
-    ("allocationEfficiency", 10),
-    ("selfStake", 10),
-    ("delegatorCut", 8),
-    ("overDelegation", 7),
-    ("transparency", 6),
-    ("delegatorAPY", 7),
-    ("queryVolume", 5),
-    ("cutStability", 5),
-    ("dataServiceDiversity", 4),
-    ("delegationTrend", 2),
-    ("serviceQuality", 20),
+    ("allocationEfficiency", 12),
+    ("selfStake", 12),
+    ("delegatorCut", 4),
+    ("overDelegation", 2),
+    ("transparency", 4),
+    ("delegatorAPY", 3),
+    ("queryVolume", 8),
+    ("cutStability", 2),
+    ("dataServiceDiversity", 6),
+    ("delegationTrend", 1),
+    ("serviceQuality", 30),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -597,9 +598,9 @@ mod tests {
     ///
     /// This case is the `base()` fixture with the cut turned up, so it is a *good* indexer rather
     /// than a flawless one: it also carries queryVolume 70, dataServiceDiversity 40, a flat
-    /// delegationTrend 60 and a neutral serviceQuality 50. It lands on **66, a B**. For what a
+    /// delegationTrend 60 and a neutral serviceQuality 50. It lands on **70, a B**. For what a
     /// genuinely flawless indexer scores see
-    /// `taking_everything_costs_a_flawless_indexer_twenty_points`.
+    /// `taking_everything_costs_a_flawless_indexer_nine_points`.
     #[test]
     fn taking_everything_costs_a_good_indexer_the_grade_but_not_the_pass() {
         let greedy = Input {
@@ -617,7 +618,7 @@ mod tests {
             "a total cut caps stability rather than rewarding it"
         );
         assert_eq!(s.breakdown.delegator_apy, 0);
-        assert_eq!(s.composite, 66, "breakdown {:?}", s.breakdown);
+        assert_eq!(s.composite, 70, "breakdown {:?}", s.breakdown);
         assert_eq!(
             s.grade,
             Grade::B,
@@ -628,12 +629,12 @@ mod tests {
     /// What a 100% cut costs an indexer that is otherwise perfect. Same inputs as
     /// `a_perfect_indexer_scores_a_hundred`, cut turned up.
     ///
-    /// A flawless indexer scores 100 (A). Taking everything zeroes delegatorCut (8) and
-    /// delegatorAPY (7) and caps cutStability (5) at 5, which is 20 points (19.75 before rounding),
-    /// landing on **80, still an A**. The dashboard's README and the Score tooltip quote this
+    /// A flawless indexer scores 100 (A). Taking everything zeroes delegatorCut (4) and
+    /// delegatorAPY (3) and caps cutStability (2) at 5, which is 9 points (8.9 before rounding),
+    /// landing on **91, an A**. The dashboard's README and the Score tooltip quote this
     /// number; if this test moves, that copy is wrong until it moves with it.
     #[test]
-    fn taking_everything_costs_a_flawless_indexer_twenty_points() {
+    fn taking_everything_costs_a_flawless_indexer_nine_points() {
         let flawless = Input {
             reo: Reo::Eligible,
             self_stake_grt: 20_000_000.0,
@@ -660,9 +661,9 @@ mod tests {
 
         assert_eq!(good.composite, 100);
         assert_eq!(good.grade, Grade::A);
-        assert_eq!(bad.composite, 80, "breakdown {:?}", bad.breakdown);
+        assert_eq!(bad.composite, 91, "breakdown {:?}", bad.breakdown);
         assert_eq!(bad.grade, Grade::A);
-        assert_eq!(good.composite - bad.composite, 20);
+        assert_eq!(good.composite - bad.composite, 9);
     }
 
     /// Attracting delegation must not lower the self-stake score. Scoring the ratio would punish
@@ -729,8 +730,8 @@ mod tests {
             service_quality: ServiceQuality::Unmeasured,
             ..base()
         });
-        assert_eq!(served.composite - silent.composite, 20);
-        assert_eq!(served.composite - unknown.composite, 10);
+        assert_eq!(served.composite - silent.composite, 30);
+        assert_eq!(served.composite - unknown.composite, 15);
     }
 
     /// A breakdown stored before serviceQuality existed reads back neutral, not as a zero.
