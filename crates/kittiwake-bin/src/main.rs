@@ -332,6 +332,9 @@ async fn main() -> anyhow::Result<()> {
             kittiwake_db::ensure_graph_support_table(p)
                 .await
                 .context("creating the graph-support mirror table")?;
+            kittiwake_db::ensure_gateway_qos_tables(p)
+                .await
+                .context("creating the gateway QoS tables")?;
             kittiwake_db::ensure_studio_sign_outs_table(p)
                 .await
                 .context("creating the Dock sign-out table")?;

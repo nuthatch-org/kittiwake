@@ -1365,6 +1365,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/provisions", get(handlers::provisions))
         .route("/api/provisions/detail", get(handlers::provision_detail))
         .route("/api/payments", get(handlers::payments))
+        .route("/api/gateways", get(handlers::gateways))
+        .route(
+            "/api/indexer/{address}/gateways",
+            get(handlers::indexer_gateways),
+        )
         .route("/api/poi", get(handlers::poi))
         // Activity
         .route("/api/delegation-events", get(handlers::delegation_events))
@@ -1535,6 +1540,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/issue-forms", get(handlers::issue_forms))
         .route("/api/file-issue", post(handlers::file_issue))
         .route("/api/support/{number}", get(handlers::support_issue))
+        .route("/api/gateways/qos", get(handlers::gateways_qos))
+        .route("/api/gateway-qos", get(handlers::gateway_qos_day))
+        .route(
+            "/api/indexer/{address}/gateway-qos",
+            get(handlers::indexer_gateway_qos),
+        )
+        .route(
+            "/api/indexer/{address}/gateway-qos/deployments",
+            get(handlers::indexer_gateway_qos_deployments),
+        )
         .route("/api/epochs", get(handlers::epochs))
         .route("/api/network-stats", get(handlers::network_stats))
         // Same fold, different panel: one cache entry serves both.
@@ -3168,6 +3183,37 @@ mod envelope_tests {
     }
 
     #[tokio::test]
+    async fn gateway_qos_refuses_a_bad_request_before_it_needs_the_database() {
+        for uri in [
+            "/api/indexer/not-an-address/gateway-qos",
+            "/api/gateway-qos?day=2001-01-01",
+            "/api/gateway-qos?day=2999-01-01",
+            "/api/gateway-qos?day=yesterday",
+            "/api/indexer/0x0000000000000000000000000000000000000001/gateway-qos/deployments?day=2001-01-01",
+        ] {
+            let resp = send(app(false), req("GET", uri, None, "")).await;
+            assert_eq!(
+                envelope_of(resp).await,
+                (StatusCode::BAD_REQUEST, "bad_request".into()),
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_qos_without_a_database_is_unavailable_not_empty() {
+        for uri in [
+            "/api/gateways/qos",
+            "/api/gateway-qos",
+            "/api/indexer/0x0000000000000000000000000000000000000001/gateway-qos",
+            "/api/indexer/0x0000000000000000000000000000000000000001/gateway-qos/deployments",
+        ] {
+            let resp = send(app(false), req("GET", uri, None, "")).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_body_of_the_wrong_type_or_shape_is_a_json_bad_request() {
         for (ct, body) in [
             ("text/plain", "hello"),
@@ -3911,6 +3957,104 @@ mod dock_session_tests {
         assert_eq!(signed_in.status(), StatusCode::OK);
         let cookie = set_cookie(&signed_in).unwrap();
         assert_eq!(status_of(&app, &cookie).await, StatusCode::OK);
+    }
+
+    /// `KITTIWAKE_TEST_DATABASE_URL=postgres://… cargo test -p kittiwake-edge -- --ignored gateway_`
+    #[tokio::test]
+    #[ignore = "needs a Postgres"]
+    async fn gateway_qos_reads_back_what_the_ingest_wrote() {
+        let pool = test_pool().await;
+        kittiwake_db::ensure_gateway_qos_tables(&pool)
+            .await
+            .unwrap();
+        let app = router(dock_state(
+            Limits::new(1000, 1000, 1000, Vec::new()),
+            Some(pool.clone()),
+        ));
+        let indexer = format!("0x{:040x}", rand_suffix());
+        let yesterday = handlers::now().div_euclid(86_400) - 1;
+        let row = kittiwake_db::GatewayIndexerDay {
+            indexer: indexer.clone(),
+            day: yesterday,
+            attempts: 40.0,
+            failed: Some(4.0),
+            latency_p95_ms: Some(300.0),
+            ..Default::default()
+        };
+        let meta = kittiwake_db::GatewayDayMeta {
+            source: "test".into(),
+            coverage_state: Some("partial".into()),
+            final_: true,
+            ..Default::default()
+        };
+        let dep = kittiwake_db::GatewayIndexerDay {
+            deployment: "QmTest".into(),
+            ..row.clone()
+        };
+        kittiwake_db::write_gateway_day(&pool, "graphops", yesterday, &meta, &[row], Some(&[dep]))
+            .await
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(call(
+                "GET",
+                &format!("/api/indexer/{indexer}/gateway-qos?days=3"),
+                [203, 0, 113, 1],
+                None,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-kittiwake-served-from"], "postgres");
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let g = body["gateways"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["gateway"] == "graphops")
+            .unwrap();
+        assert_eq!(g["stale"], serde_json::json!(false));
+        assert_eq!(g["totals"]["acceptance_rate"], serde_json::json!(0.9));
+        assert_eq!(g["days"][0]["latency_p95_ms"], serde_json::json!(300.0));
+        // The source said the day had gaps: served, and named as partial.
+        assert_eq!(g["partial_days"].as_array().unwrap().len(), 1);
+
+        let day = chrono::DateTime::from_timestamp(yesterday * 86_400, 0)
+            .unwrap()
+            .date_naive();
+        let resp = app
+            .clone()
+            .oneshot(call(
+                "GET",
+                &format!("/api/indexer/{indexer}/gateway-qos/deployments?day={day}"),
+                [203, 0, 113, 1],
+                None,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let g = body["gateways"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["gateway"] == "graphops")
+            .unwrap();
+        assert_eq!(g["deployments_read"], serde_json::json!(true));
+        assert_eq!(g["deployments"][0]["deployment"], "QmTest");
     }
 
     fn rand_suffix() -> u128 {

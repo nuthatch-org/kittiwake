@@ -902,6 +902,37 @@ pub async fn payments(
 }
 
 #[derive(serde::Deserialize)]
+pub struct GatewaysQuery {
+    #[serde(default = "d_gateway_days")]
+    pub days: i64,
+}
+fn d_gateway_days() -> i64 {
+    90
+}
+
+pub async fn gateways(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<GatewaysQuery>,
+) -> Result<Response, ErrorResponse> {
+    budget!(st, peer, headers);
+    Ok(envelope(routes::gateways(&st.read, q.days).await?))
+}
+
+pub async fn indexer_gateways(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(address): Path<String>,
+) -> Result<Response, ErrorResponse> {
+    budget!(st, peer, headers);
+    Ok(envelope(
+        routes::indexer_gateways(&st.read, &addr(&address)).await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
 pub struct PoiQuery {
     pub deployment: Option<String>,
     #[serde(default = "d_poi_first")]
@@ -2550,6 +2581,158 @@ pub async fn support(
     );
     crate::no_store(resp.headers_mut());
     Ok(resp)
+}
+
+fn postgres(v: serde_json::Value) -> Response {
+    let mut resp = axum::Json(v).into_response();
+    resp.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-kittiwake-served-from"),
+        axum::http::HeaderValue::from_static("postgres"),
+    );
+    crate::no_store(resp.headers_mut());
+    resp
+}
+
+fn gateway_pool(st: &AppState) -> Result<&kittiwake_db::Pool, ApiError> {
+    st.pool.as_ref().ok_or_else(|| {
+        ApiError::Unavailable("no database is configured: gateway QoS days are kept there".into())
+    })
+}
+
+/// How far back a gateway's days are kept: the ingest's backfill window.
+const GATEWAY_QOS_DAYS: i64 = 28;
+
+#[derive(serde::Deserialize)]
+pub struct GatewayQosQuery {
+    #[serde(default = "d_gateway_qos_days")]
+    pub days: i64,
+}
+
+fn d_gateway_qos_days() -> i64 {
+    7
+}
+
+#[derive(serde::Deserialize)]
+pub struct GatewayDayQuery {
+    /// `YYYY-MM-DD`; yesterday when absent, the newest whole day either source can have.
+    pub day: Option<chrono::NaiveDate>,
+}
+
+/// A whole UTC day inside what is kept; yesterday when none is named.
+fn gateway_day(day: Option<chrono::NaiveDate>, today: i64) -> Result<i64, ApiError> {
+    let day = day.map_or(today - 1, |d| {
+        d.and_time(chrono::NaiveTime::MIN).and_utc().timestamp() / 86_400
+    });
+    if day >= today || day < today - GATEWAY_QOS_DAYS {
+        return Err(ApiError::BadRequest(format!(
+            "day must be a whole UTC day within the last {GATEWAY_QOS_DAYS}"
+        )));
+    }
+    Ok(day)
+}
+
+/// `/api/gateways/qos`: every gateway QoS is kept for, how current it is, and what it publishes.
+pub async fn gateways_qos(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, ErrorResponse> {
+    budget!(st, peer, headers);
+    let pool = gateway_pool(&st)?;
+    let today = now().div_euclid(86_400);
+    let (days, docs) = futures::try_join!(
+        kittiwake_db::gateway_days(pool, today - GATEWAY_QOS_DAYS, today),
+        kittiwake_db::gateway_documents(pool),
+    )
+    .map_err(kittiwake_db::unavailable)?;
+    if days.is_empty() && docs.is_empty() {
+        return Err(ApiError::Unavailable("the gateway QoS ingest has not run yet".into()).into());
+    }
+    Ok(postgres(kittiwake_read::gateway_qos::gateways_answer(
+        today, &days, &docs,
+    )))
+}
+
+/// `/api/gateway-qos?day=`: every indexer on one whole UTC day, per gateway.
+pub async fn gateway_qos_day(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<GatewayDayQuery>,
+) -> Result<Response, ErrorResponse> {
+    budget!(st, peer, headers);
+    let today = now().div_euclid(86_400);
+    let day = gateway_day(q.day, today)?;
+    let pool = gateway_pool(&st)?;
+    let (days, rows) = futures::try_join!(
+        kittiwake_db::gateway_days(pool, today - GATEWAY_QOS_DAYS, today),
+        kittiwake_db::gateway_network_day(pool, day),
+    )
+    .map_err(kittiwake_db::unavailable)?;
+    if days.is_empty() {
+        return Err(ApiError::Unavailable("the gateway QoS ingest has not run yet".into()).into());
+    }
+    Ok(postgres(kittiwake_read::gateway_qos::day_answer(
+        day, today, &days, &rows,
+    )))
+}
+
+/// `/api/indexer/{address}/gateway-qos?days=`: one indexer's whole UTC days on every gateway.
+pub async fn indexer_gateway_qos(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(address): Path<String>,
+    Query(q): Query<GatewayQosQuery>,
+) -> Result<Response, ErrorResponse> {
+    budget!(st, peer, headers);
+    let indexer = addr(&address);
+    if !kittiwake_read::sql::is_address(&indexer) {
+        return Err(ApiError::BadRequest("not an address".into()).into());
+    }
+    let pool = gateway_pool(&st)?;
+    let today = now().div_euclid(86_400);
+    let (from, to) = (today - q.days.clamp(1, GATEWAY_QOS_DAYS), today - 1);
+    let (days, rows) = futures::try_join!(
+        kittiwake_db::gateway_days(pool, from, to),
+        kittiwake_db::gateway_indexer_days(pool, &indexer, from, to),
+    )
+    .map_err(kittiwake_db::unavailable)?;
+    if days.is_empty() {
+        return Err(ApiError::Unavailable("the gateway QoS ingest has not run yet".into()).into());
+    }
+    Ok(postgres(kittiwake_read::gateway_qos::indexer_answer(
+        &indexer, from, to, today, &days, &rows,
+    )))
+}
+
+/// `/api/indexer/{address}/gateway-qos/deployments?day=`: one indexer's deployments on one day.
+pub async fn indexer_gateway_qos_deployments(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(address): Path<String>,
+    Query(q): Query<GatewayDayQuery>,
+) -> Result<Response, ErrorResponse> {
+    budget!(st, peer, headers);
+    let indexer = addr(&address);
+    if !kittiwake_read::sql::is_address(&indexer) {
+        return Err(ApiError::BadRequest("not an address".into()).into());
+    }
+    let today = now().div_euclid(86_400);
+    let day = gateway_day(q.day, today)?;
+    let pool = gateway_pool(&st)?;
+    let (days, rows) = futures::try_join!(
+        kittiwake_db::gateway_days(pool, today - GATEWAY_QOS_DAYS, today),
+        kittiwake_db::gateway_deployment_day(pool, &indexer, day),
+    )
+    .map_err(kittiwake_db::unavailable)?;
+    if days.is_empty() {
+        return Err(ApiError::Unavailable("the gateway QoS ingest has not run yet".into()).into());
+    }
+    Ok(postgres(kittiwake_read::gateway_qos::deployments_answer(
+        &indexer, day, today, &days, &rows,
+    )))
 }
 
 /// `/api/support/{number}`: one thread, with its opening post and every reply.

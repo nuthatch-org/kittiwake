@@ -237,6 +237,11 @@ pub mod coverage {
     /// Every entry here is a thing somebody chose. Empty would be better; a long list is a smell.
     pub const UNCHECKED: &[(&str, Excused, &str)] = &[
         (
+            "/api/gateways",
+            Excused::Entirely,
+            "the incumbent has no such route. It folds the same tally and escrow tables /api/payments reads, which parity does compare; the payer-to-gateway labelling is tested in `kittiwake_read::gateways`",
+        ),
+        (
             "/api/provisions/detail",
             Excused::Entirely,
             "the incumbent has no such route. Its thaw requests and activity are nest folds checked against HorizonStaking's own thaw request lists and tokensThawing when it was written; the rest is contract reads, which parity cannot compare either",
@@ -355,6 +360,28 @@ pub mod coverage {
             "/api/indexer/{address}/qos-qualifying-days",
             Excused::Entirely,
             "new with kittiwake#170, so there is no incumbent to compare against. The counts are held to the stored rows by kittiwake-read's own tests",
+        ),
+        (
+            "/api/gateways/qos",
+            Excused::Entirely,
+            "new with the second gateway, so there is no incumbent. The GraphOps half is pinned to \
+             saved answers from its QoS API by kittiwake-ext's tests, the Foundation half is \
+             qos_indexer_day relabelled",
+        ),
+        (
+            "/api/gateway-qos",
+            Excused::Entirely,
+            "new with the second gateway, so there is no incumbent; same tests as /api/gateways/qos",
+        ),
+        (
+            "/api/indexer/{address}/gateway-qos/deployments",
+            Excused::Entirely,
+            "new with the second gateway, so there is no incumbent; same tests as /api/gateways/qos",
+        ),
+        (
+            "/api/indexer/{address}/gateway-qos",
+            Excused::Entirely,
+            "new with the second gateway, so there is no incumbent; same tests as /api/gateways/qos",
         ),
         (
             "/api/sql/query",

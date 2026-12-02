@@ -183,6 +183,22 @@ const SUMMARIES: &[Operation] = &[
         "One graph-support thread: the opening post and every reply.",
     ),
     op(
+        "/api/gateways/qos",
+        "Every gateway whose QoS account is kept, how current it is, and its published constraints and changelog.",
+    ),
+    op(
+        "/api/gateway-qos",
+        "Every indexer on one whole UTC day as each gateway measured it, side by side, with totals.",
+    ),
+    op(
+        "/api/indexer/{address}/gateway-qos",
+        "One indexer's whole UTC days on every gateway, each in the statistics that gateway publishes.",
+    ),
+    op(
+        "/api/indexer/{address}/gateway-qos/deployments",
+        "One indexer's deployments on one whole UTC day as each gateway measured them.",
+    ),
+    op(
         "/api/subgraph-deployment/{hash}",
         "One subgraph deployment's directory row, by IPFS hash.",
     ),
@@ -206,6 +222,14 @@ const SUMMARIES: &[Operation] = &[
     op(
         "/api/payments",
         "Query-fee collections and RAV redemptions.",
+    ),
+    op(
+        "/api/gateways",
+        "Query fees, collections, indexers paid and Graph Tally escrow per subgraph gateway, with a daily series.",
+    ),
+    op(
+        "/api/indexer/{address}/gateways",
+        "One indexer's query fees and escrow per subgraph gateway, and which funding gateways have had nothing collected in 30 days.",
     ),
     op("/api/poi", "Proof-of-indexing consensus across indexers."),
     op(

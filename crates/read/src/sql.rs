@@ -912,6 +912,48 @@ pub fn tally_by_payer_sql(receiver: Option<&str>) -> Option<String> {
     ))
 }
 
+/// Query-fee collections per payer and receiver, uncapped: a gateway's indexer count is a distinct
+/// count across its senders, which only survives the fold if the receiver is still on the row.
+pub fn gateway_collections_sql(receiver: Option<&str>) -> Option<String> {
+    let rc = receiver_clause("receiver", receiver)?;
+    Some(format!(
+        "SELECT LOWER(payer) AS payer, LOWER(receiver) AS receiver, COUNT(*) AS collections, \
+         CAST(SUM(CAST(tokens AS HUGEINT)) AS VARCHAR) AS tokens, MAX(block_timestamp) AS last_collected \
+         FROM tally__payment_collected WHERE CAST(\"paymentType\" AS VARCHAR) = '0'{rc} \
+         GROUP BY 1, 2 ORDER BY 1, 2"
+    ))
+}
+
+/// Query-fee collections per payer and UTC day, the whole history: a few hundred rows a year.
+pub fn gateway_daily_sql() -> String {
+    "SELECT LOWER(payer) AS payer, CAST(block_timestamp // 86400 AS BIGINT) AS unix_day, \
+     COUNT(*) AS collections, CAST(SUM(CAST(tokens AS HUGEINT)) AS VARCHAR) AS tokens \
+     FROM tally__payment_collected WHERE CAST(\"paymentType\" AS VARCHAR) = '0' \
+     GROUP BY 1, 2 ORDER BY 2, 1"
+        .to_string()
+}
+
+/// Graph Tally escrow per payer and receiver: deposits less withdrawals and collections, with the
+/// deposits alongside. Escrow under any other collector is not query-fee escrow.
+pub fn gateway_escrow_sql(receiver: Option<&str>) -> Option<String> {
+    let rc = receiver_clause("receiver", receiver)?;
+    let having = if receiver.is_some() {
+        ""
+    } else {
+        "HAVING SUM(d) > 0 "
+    };
+    let c = format!("LOWER(collector) = '{TALLY_COLLECTOR}'{rc}");
+    Some(format!(
+        "WITH mv AS (\
+         SELECT LOWER(payer) p, LOWER(receiver) r, CAST(tokens AS HUGEINT) d FROM escrow__deposit WHERE {c} \
+         UNION ALL SELECT LOWER(payer), LOWER(receiver), -CAST(tokens AS HUGEINT) FROM escrow__withdraw WHERE {c} \
+         UNION ALL SELECT LOWER(payer), LOWER(receiver), -CAST(tokens AS HUGEINT) FROM escrow__escrow_collected WHERE {c}\
+         ) SELECT p AS payer, r AS receiver, CAST(SUM(d) AS VARCHAR) AS balance, \
+         CAST(SUM(CASE WHEN d > 0 THEN d ELSE 0 END) AS VARCHAR) AS deposited \
+         FROM mv GROUP BY 1, 2 {having}ORDER BY 1, 2"
+    ))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Deployments and curation
 // ---------------------------------------------------------------------------------------------
@@ -1596,6 +1638,53 @@ mod tests {
                 "{q}"
             );
         }
+    }
+
+    #[test]
+    fn the_gateway_statements_refuse_what_is_not_an_address_and_are_never_capped() {
+        let bad = "0x0e91' OR 1=1 --";
+        assert!(gateway_collections_sql(Some(bad)).is_none());
+        assert!(gateway_escrow_sql(Some(bad)).is_none());
+        let addr = "0xb43b2cccceada5292732a8c58ae134adefce09bb";
+        for q in [
+            gateway_collections_sql(None).unwrap(),
+            gateway_collections_sql(Some(addr)).unwrap(),
+            gateway_daily_sql(),
+            gateway_escrow_sql(None).unwrap(),
+            gateway_escrow_sql(Some(addr)).unwrap(),
+        ] {
+            assert!(
+                !q.contains("LIMIT"),
+                "a fold summed from a capped list is short: {q}"
+            );
+        }
+        assert!(
+            gateway_collections_sql(Some(addr))
+                .unwrap()
+                .contains(&format!("LOWER(receiver) = '{addr}'"))
+        );
+    }
+
+    /// An indexing-fee collection through the same collector is not gateway revenue.
+    #[test]
+    fn gateway_collections_are_query_fees_only() {
+        let only = "CAST(\"paymentType\" AS VARCHAR) = '0'";
+        assert!(gateway_collections_sql(None).unwrap().contains(only));
+        assert!(gateway_daily_sql().contains(only));
+    }
+
+    #[test]
+    fn gateway_escrow_is_the_tally_collectors_and_filters_every_leg() {
+        let addr = "0xb43b2cccceada5292732a8c58ae134adefce09bb";
+        let q = gateway_escrow_sql(Some(addr)).unwrap();
+        assert_eq!(q.matches(&format!("LOWER(receiver) = '{addr}'")).count(), 3);
+        assert_eq!(q.matches(TALLY_COLLECTOR).count(), 3);
+        assert!(!q.contains("HAVING"));
+        assert!(
+            gateway_escrow_sql(None)
+                .unwrap()
+                .contains("HAVING SUM(d) > 0")
+        );
     }
 
     #[test]
