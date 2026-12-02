@@ -362,6 +362,28 @@ pub mod coverage {
             "new with kittiwake#170, so there is no incumbent to compare against. The counts are held to the stored rows by kittiwake-read's own tests",
         ),
         (
+            "/api/gateways/qos",
+            Excused::Entirely,
+            "new with the second gateway, so there is no incumbent. The GraphOps half is pinned to \
+             saved answers from its QoS API by kittiwake-ext's tests, the Foundation half is \
+             qos_indexer_day relabelled",
+        ),
+        (
+            "/api/gateway-qos",
+            Excused::Entirely,
+            "new with the second gateway, so there is no incumbent; same tests as /api/gateways/qos",
+        ),
+        (
+            "/api/indexer/{address}/gateway-qos/deployments",
+            Excused::Entirely,
+            "new with the second gateway, so there is no incumbent; same tests as /api/gateways/qos",
+        ),
+        (
+            "/api/indexer/{address}/gateway-qos",
+            Excused::Entirely,
+            "new with the second gateway, so there is no incumbent; same tests as /api/gateways/qos",
+        ),
+        (
             "/api/sql/query",
             Excused::Entirely,
             "POST with a body; the harness only issues GETs",

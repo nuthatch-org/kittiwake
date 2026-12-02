@@ -2104,6 +2104,514 @@ pub async fn graph_support_ingested_at(
     Ok(row.map(|r| r.0))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Gateway QoS: each gateway's own account of the indexers it routes to, one UTC day at a time
+// ---------------------------------------------------------------------------------------------
+
+/// The gateway QoS tables. Ours alone; `db/schema.sql` declares them.
+pub async fn ensure_gateway_qos_tables(pool: &Pool) -> Result<(), DbError> {
+    for ddl in [
+        "CREATE TABLE IF NOT EXISTS gateway_qos_day ( \
+           gateway TEXT NOT NULL, day DATE NOT NULL, source TEXT NOT NULL, \
+           indexers INTEGER NOT NULL, deployments_read BOOLEAN NOT NULL, \
+           coverage_state TEXT, coverage_issues TEXT, collection_status TEXT, \
+           metrics_version TEXT, final BOOLEAN NOT NULL, fetched_at TIMESTAMPTZ NOT NULL, \
+           PRIMARY KEY (gateway, day) )",
+        "CREATE TABLE IF NOT EXISTS gateway_indexer_qos_day ( \
+           gateway TEXT NOT NULL, indexer TEXT NOT NULL, day DATE NOT NULL, \
+           attempts DOUBLE PRECISION NOT NULL, failed DOUBLE PRECISION, \
+           acceptance_rate DOUBLE PRECISION, latency_p95_ms DOUBLE PRECISION, \
+           latency_mean_ms DOUBLE PRECISION, lag_p95_seconds DOUBLE PRECISION, \
+           blocks_behind_mean DOUBLE PRECISION, fees_grt DOUBLE PRECISION, \
+           failure_counts JSONB, \
+           PRIMARY KEY (gateway, indexer, day) )",
+        "CREATE TABLE IF NOT EXISTS gateway_deployment_qos_day ( \
+           gateway TEXT NOT NULL, indexer TEXT NOT NULL, deployment TEXT NOT NULL, \
+           chain TEXT NOT NULL, day DATE NOT NULL, \
+           attempts DOUBLE PRECISION NOT NULL, failed DOUBLE PRECISION, \
+           acceptance_rate DOUBLE PRECISION, latency_p95_ms DOUBLE PRECISION, \
+           latency_mean_ms DOUBLE PRECISION, lag_p95_seconds DOUBLE PRECISION, \
+           blocks_behind_mean DOUBLE PRECISION, fees_grt DOUBLE PRECISION, \
+           failure_counts JSONB, \
+           PRIMARY KEY (gateway, indexer, deployment, chain, day) )",
+        "CREATE INDEX IF NOT EXISTS gateway_indexer_qos_day_indexer \
+           ON gateway_indexer_qos_day (indexer, day)",
+        "CREATE TABLE IF NOT EXISTS gateway_document ( \
+           gateway TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, \
+           document JSONB NOT NULL, fetched_at TIMESTAMPTZ NOT NULL, \
+           PRIMARY KEY (gateway, kind) )",
+    ] {
+        sqlx::query(ddl).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// One indexer's day as one gateway measured it, whole or on one deployment. Gateways do not
+/// publish the same statistics, so each keeps its own columns and leaves the others null rather
+/// than passing a mean off as a p95.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
+pub struct GatewayIndexerDay {
+    pub gateway: String,
+    pub indexer: String,
+    /// Empty on a whole-indexer row.
+    pub deployment: String,
+    /// Empty when the source named none, or more than one.
+    pub chain: String,
+    /// Unix day number.
+    pub day: i64,
+    pub attempts: f64,
+    pub failed: Option<f64>,
+    pub acceptance_rate: Option<f64>,
+    pub latency_p95_ms: Option<f64>,
+    pub latency_mean_ms: Option<f64>,
+    pub lag_p95_seconds: Option<f64>,
+    pub blocks_behind_mean: Option<f64>,
+    pub fees_grt: Option<f64>,
+    /// Failures by class, keyed as the source names them.
+    pub failure_counts: Option<serde_json::Value>,
+}
+
+/// How far a stored day can be trusted, as its source said when it was read.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
+pub struct GatewayDayMeta {
+    pub source: String,
+    /// The source's coverage verdict (`no_known_gaps`, `partial`, `unknown`), when it gives one.
+    pub coverage_state: Option<String>,
+    pub coverage_issues: Vec<String>,
+    pub collection_status: Option<String>,
+    pub metrics_version: Option<String>,
+    /// The source will not change this day again: it is not read a second time.
+    pub final_: bool,
+}
+
+/// Where a stored gateway day came from, and when.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GatewayDay {
+    pub gateway: String,
+    /// Unix day number.
+    pub day: i64,
+    pub indexers: i64,
+    pub deployments_read: bool,
+    #[serde(flatten)]
+    pub meta: GatewayDayMeta,
+    pub fetched_at: chrono::DateTime<chrono::Utc>,
+}
+
+async fn insert_gateway_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table: GatewayTable,
+    gateway: &str,
+    date: chrono::NaiveDate,
+    rows: &[GatewayIndexerDay],
+) -> Result<u64, DbError> {
+    let sql = match table {
+        GatewayTable::Indexer => {
+            "INSERT INTO gateway_indexer_qos_day (gateway, indexer, day, attempts, failed, \
+             acceptance_rate, latency_p95_ms, latency_mean_ms, lag_p95_seconds, \
+             blocks_behind_mean, fees_grt, failure_counts) \
+             SELECT $1, i, $2::date, a, f, r, lp, lm, lag, bb, fee, fc \
+             FROM UNNEST($3::text[], $4::float8[], $5::float8[], $6::float8[], $7::float8[], \
+             $8::float8[], $9::float8[], $10::float8[], $11::float8[], $12::jsonb[], \
+             $13::text[], $14::text[]) AS t(i, a, f, r, lp, lm, lag, bb, fee, fc, d, c)"
+        }
+        GatewayTable::Deployment => {
+            "INSERT INTO gateway_deployment_qos_day (gateway, indexer, deployment, chain, day, \
+             attempts, failed, acceptance_rate, latency_p95_ms, latency_mean_ms, lag_p95_seconds, \
+             blocks_behind_mean, fees_grt, failure_counts) \
+             SELECT $1, i, d, c, $2::date, a, f, r, lp, lm, lag, bb, fee, fc \
+             FROM UNNEST($3::text[], $4::float8[], $5::float8[], $6::float8[], $7::float8[], \
+             $8::float8[], $9::float8[], $10::float8[], $11::float8[], $12::jsonb[], \
+             $13::text[], $14::text[]) AS t(i, a, f, r, lp, lm, lag, bb, fee, fc, d, c)"
+        }
+    };
+    Ok(sqlx::query(sql)
+        .bind(gateway)
+        .bind(date)
+        .bind(rows.iter().map(|r| r.indexer.clone()).collect::<Vec<_>>())
+        .bind(rows.iter().map(|r| r.attempts).collect::<Vec<_>>())
+        .bind(rows.iter().map(|r| r.failed).collect::<Vec<_>>())
+        .bind(rows.iter().map(|r| r.acceptance_rate).collect::<Vec<_>>())
+        .bind(rows.iter().map(|r| r.latency_p95_ms).collect::<Vec<_>>())
+        .bind(rows.iter().map(|r| r.latency_mean_ms).collect::<Vec<_>>())
+        .bind(rows.iter().map(|r| r.lag_p95_seconds).collect::<Vec<_>>())
+        .bind(
+            rows.iter()
+                .map(|r| r.blocks_behind_mean)
+                .collect::<Vec<_>>(),
+        )
+        .bind(rows.iter().map(|r| r.fees_grt).collect::<Vec<_>>())
+        .bind(
+            rows.iter()
+                .map(|r| r.failure_counts.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            rows.iter()
+                .map(|r| r.deployment.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind(rows.iter().map(|r| r.chain.clone()).collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await?
+        .rows_affected())
+}
+
+#[derive(Clone, Copy)]
+enum GatewayTable {
+    Indexer,
+    Deployment,
+}
+
+/// Replace one gateway's day. Callers refuse an empty day before this: storing one would make every
+/// indexer look unmeasured. `deployments` is `None` when they were not read for this day, which
+/// leaves any stored ones alone rather than deleting them.
+pub async fn write_gateway_day(
+    pool: &Pool,
+    gateway: &str,
+    day: i64,
+    meta: &GatewayDayMeta,
+    rows: &[GatewayIndexerDay],
+    deployments: Option<&[GatewayIndexerDay]>,
+) -> Result<u64, DbError> {
+    let date = qos_date(day);
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM gateway_indexer_qos_day WHERE gateway = $1 AND day = $2")
+        .bind(gateway)
+        .bind(date)
+        .execute(&mut *tx)
+        .await?;
+    let mut written =
+        insert_gateway_rows(&mut tx, GatewayTable::Indexer, gateway, date, rows).await?;
+    if let Some(deps) = deployments {
+        sqlx::query("DELETE FROM gateway_deployment_qos_day WHERE gateway = $1 AND day = $2")
+            .bind(gateway)
+            .bind(date)
+            .execute(&mut *tx)
+            .await?;
+        written +=
+            insert_gateway_rows(&mut tx, GatewayTable::Deployment, gateway, date, deps).await?;
+    }
+    sqlx::query(
+        "INSERT INTO gateway_qos_day (gateway, day, source, indexers, deployments_read, \
+         coverage_state, coverage_issues, collection_status, metrics_version, final, fetched_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW()) \
+         ON CONFLICT (gateway, day) DO UPDATE SET source = EXCLUDED.source, \
+         indexers = EXCLUDED.indexers, \
+         deployments_read = EXCLUDED.deployments_read OR gateway_qos_day.deployments_read, \
+         coverage_state = EXCLUDED.coverage_state, coverage_issues = EXCLUDED.coverage_issues, \
+         collection_status = EXCLUDED.collection_status, \
+         metrics_version = EXCLUDED.metrics_version, final = EXCLUDED.final, fetched_at = NOW()",
+    )
+    .bind(gateway)
+    .bind(date)
+    .bind(&meta.source)
+    .bind(rows.len() as i32)
+    .bind(deployments.is_some())
+    .bind(&meta.coverage_state)
+    .bind((!meta.coverage_issues.is_empty()).then(|| meta.coverage_issues.join(",")))
+    .bind(&meta.collection_status)
+    .bind(&meta.metrics_version)
+    .bind(meta.final_)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(written)
+}
+
+#[derive(sqlx::FromRow)]
+struct GatewayDayRow {
+    gateway: String,
+    day: chrono::NaiveDate,
+    source: String,
+    indexers: i64,
+    deployments_read: bool,
+    coverage_state: Option<String>,
+    coverage_issues: Option<String>,
+    collection_status: Option<String>,
+    metrics_version: Option<String>,
+    final_: bool,
+    fetched_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Every gateway's stored days from `from` to `to` inclusive.
+pub async fn gateway_days(pool: &Pool, from: i64, to: i64) -> Result<Vec<GatewayDay>, DbError> {
+    let rows = sqlx::query_as::<_, GatewayDayRow>(
+        "SELECT gateway, day, source, indexers::bigint AS indexers, deployments_read, \
+         coverage_state, coverage_issues, collection_status, metrics_version, final AS final_, \
+         fetched_at FROM gateway_qos_day WHERE day BETWEEN $1 AND $2 ORDER BY gateway, day",
+    )
+    .bind(qos_date(from))
+    .bind(qos_date(to))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| GatewayDay {
+            gateway: r.gateway,
+            day: qos_day_number(r.day),
+            indexers: r.indexers,
+            deployments_read: r.deployments_read,
+            meta: GatewayDayMeta {
+                source: r.source,
+                coverage_state: r.coverage_state,
+                coverage_issues: r
+                    .coverage_issues
+                    .map(|i| i.split(',').map(str::to_string).collect())
+                    .unwrap_or_default(),
+                collection_status: r.collection_status,
+                metrics_version: r.metrics_version,
+                final_: r.final_,
+            },
+            fetched_at: r.fetched_at,
+        })
+        .collect())
+}
+
+#[derive(sqlx::FromRow)]
+struct GatewayIndexerDayRow {
+    gateway: String,
+    indexer: String,
+    deployment: String,
+    chain: String,
+    day: chrono::NaiveDate,
+    attempts: f64,
+    failed: Option<f64>,
+    acceptance_rate: Option<f64>,
+    latency_p95_ms: Option<f64>,
+    latency_mean_ms: Option<f64>,
+    lag_p95_seconds: Option<f64>,
+    blocks_behind_mean: Option<f64>,
+    fees_grt: Option<f64>,
+    failure_counts: Option<serde_json::Value>,
+}
+
+impl From<GatewayIndexerDayRow> for GatewayIndexerDay {
+    fn from(r: GatewayIndexerDayRow) -> Self {
+        Self {
+            gateway: r.gateway,
+            indexer: r.indexer,
+            deployment: r.deployment,
+            chain: r.chain,
+            day: qos_day_number(r.day),
+            attempts: r.attempts,
+            failed: r.failed,
+            acceptance_rate: r.acceptance_rate,
+            latency_p95_ms: r.latency_p95_ms,
+            latency_mean_ms: r.latency_mean_ms,
+            lag_p95_seconds: r.lag_p95_seconds,
+            blocks_behind_mean: r.blocks_behind_mean,
+            fees_grt: r.fees_grt,
+            failure_counts: r.failure_counts,
+        }
+    }
+}
+
+macro_rules! gateway_indexer_day_columns {
+    () => {
+        "SELECT gateway, indexer, '' AS deployment, '' AS chain, day, attempts, failed, \
+         acceptance_rate, latency_p95_ms, latency_mean_ms, lag_p95_seconds, blocks_behind_mean, \
+         fees_grt, failure_counts FROM gateway_indexer_qos_day "
+    };
+}
+
+/// One indexer's deployments on one day, every gateway that read them.
+pub async fn gateway_deployment_day(
+    pool: &Pool,
+    indexer: &str,
+    day: i64,
+) -> Result<Vec<GatewayIndexerDay>, DbError> {
+    let rows = sqlx::query_as::<_, GatewayIndexerDayRow>(
+        "SELECT gateway, indexer, deployment, chain, day, attempts, failed, acceptance_rate, \
+         latency_p95_ms, latency_mean_ms, lag_p95_seconds, blocks_behind_mean, fees_grt, \
+         failure_counts FROM gateway_deployment_qos_day WHERE indexer = $1 AND day = $2 \
+         ORDER BY gateway, attempts DESC, deployment",
+    )
+    .bind(indexer)
+    .bind(qos_date(day))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// One indexer's days from `from` to `to` inclusive, every gateway.
+pub async fn gateway_indexer_days(
+    pool: &Pool,
+    indexer: &str,
+    from: i64,
+    to: i64,
+) -> Result<Vec<GatewayIndexerDay>, DbError> {
+    let rows = sqlx::query_as::<_, GatewayIndexerDayRow>(concat!(
+        gateway_indexer_day_columns!(),
+        "WHERE indexer = $1 AND day BETWEEN $2 AND $3 ORDER BY gateway, day"
+    ))
+    .bind(indexer)
+    .bind(qos_date(from))
+    .bind(qos_date(to))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// Every indexer on one day, every gateway: the side-by-side table.
+pub async fn gateway_network_day(pool: &Pool, day: i64) -> Result<Vec<GatewayIndexerDay>, DbError> {
+    let rows = sqlx::query_as::<_, GatewayIndexerDayRow>(concat!(
+        gateway_indexer_day_columns!(),
+        "WHERE day = $1 ORDER BY gateway, attempts DESC, indexer"
+    ))
+    .bind(qos_date(day))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+#[derive(sqlx::FromRow)]
+struct OracleDayRow {
+    indexer: String,
+    query_count: f64,
+    num_200: Option<f64>,
+    success_rate: Option<f64>,
+    latency_ms: Option<f64>,
+    blocks_behind: Option<f64>,
+    total_query_fees: f64,
+}
+
+/// The Foundation oracle's stored days, reshaped as that gateway's account of them.
+///
+/// Read from `qos_indexer_day`, which `ingest-qos-days` keeps, rather than asking the nest again:
+/// one source for those figures, and this copy only relabels them. The oracle publishes averages
+/// per five-minute bucket, so its latency and lag go in the mean columns, and lag in blocks.
+pub async fn foundation_oracle_day(
+    pool: &Pool,
+    day: i64,
+) -> Result<Vec<GatewayIndexerDay>, DbError> {
+    let rows = sqlx::query_as::<_, OracleDayRow>(
+        "SELECT indexer, query_count, num_200, success_rate, latency_ms, blocks_behind, \
+         total_query_fees FROM qos_indexer_day WHERE day = $1 ORDER BY indexer",
+    )
+    .bind(qos_date(day))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| GatewayIndexerDay {
+            indexer: r.indexer,
+            day,
+            attempts: r.query_count,
+            failed: r.num_200.map(|ok| (r.query_count - ok).max(0.0)),
+            acceptance_rate: r.success_rate,
+            latency_p95_ms: None,
+            latency_mean_ms: r.latency_ms,
+            lag_p95_seconds: None,
+            blocks_behind_mean: r.blocks_behind,
+            fees_grt: Some(r.total_query_fees),
+            ..Default::default()
+        })
+        .collect())
+}
+
+/// The oracle's deployments for one day, from `qos_allocation_day`. The oracle can carry more than
+/// one gateway id; they are summed into this one gateway, latency and lag weighted by queries.
+pub async fn foundation_oracle_deployments(
+    pool: &Pool,
+    day: i64,
+) -> Result<Vec<GatewayIndexerDay>, DbError> {
+    let rows = sqlx::query_as::<_, OracleDeploymentRow>(
+        "SELECT indexer, deployment, chain, SUM(query_count) AS query_count, \
+         SUM(num_200) AS num_200, \
+         SUM(latency_ms * query_count) / NULLIF(SUM(query_count) FILTER \
+           (WHERE latency_ms IS NOT NULL), 0) AS latency_ms, \
+         SUM(blocks_behind * query_count) / NULLIF(SUM(query_count) FILTER \
+           (WHERE blocks_behind IS NOT NULL), 0) AS blocks_behind, \
+         SUM(total_query_fees) AS total_query_fees \
+         FROM qos_allocation_day WHERE day = $1 GROUP BY indexer, deployment, chain \
+         ORDER BY indexer, deployment, chain",
+    )
+    .bind(qos_date(day))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| GatewayIndexerDay {
+            indexer: r.indexer,
+            deployment: r.deployment,
+            chain: r.chain,
+            day,
+            attempts: r.query_count,
+            failed: r.num_200.map(|ok| (r.query_count - ok).max(0.0)),
+            acceptance_rate: r
+                .num_200
+                .filter(|_| r.query_count > 0.0)
+                .map(|ok| ok / r.query_count),
+            latency_mean_ms: r.latency_ms,
+            blocks_behind_mean: r.blocks_behind,
+            fees_grt: Some(r.total_query_fees),
+            ..Default::default()
+        })
+        .collect())
+}
+
+#[derive(sqlx::FromRow)]
+struct OracleDeploymentRow {
+    indexer: String,
+    deployment: String,
+    chain: String,
+    query_count: f64,
+    num_200: Option<f64>,
+    latency_ms: Option<f64>,
+    blocks_behind: Option<f64>,
+    total_query_fees: f64,
+}
+
+/// Whether the oracle day is settled, `None` when it is not stored.
+pub async fn qos_day_settled(pool: &Pool, day: i64) -> Result<Option<bool>, DbError> {
+    let row: Option<(bool,)> = sqlx::query_as("SELECT settled FROM qos_day WHERE day = $1")
+        .bind(qos_date(day))
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|r| r.0))
+}
+
+/// What a gateway publishes beside its QoS: its constraints, its changelog. Kept as published.
+pub async fn write_gateway_document(
+    pool: &Pool,
+    gateway: &str,
+    kind: &str,
+    source: &str,
+    document: &serde_json::Value,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO gateway_document (gateway, kind, source, document, fetched_at) \
+         VALUES ($1, $2, $3, $4, NOW()) \
+         ON CONFLICT (gateway, kind) DO UPDATE SET source = EXCLUDED.source, \
+         document = EXCLUDED.document, fetched_at = NOW()",
+    )
+    .bind(gateway)
+    .bind(kind)
+    .bind(source)
+    .bind(document)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, sqlx::FromRow)]
+pub struct GatewayDocument {
+    pub gateway: String,
+    pub kind: String,
+    pub source: String,
+    pub document: serde_json::Value,
+    pub fetched_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub async fn gateway_documents(pool: &Pool) -> Result<Vec<GatewayDocument>, DbError> {
+    Ok(sqlx::query_as::<_, GatewayDocument>(
+        "SELECT gateway, kind, source, document, fetched_at FROM gateway_document \
+         ORDER BY gateway, kind",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
 // ── Saying what is wrong, without being asked twice ──────────────────────────
 
 /// The schema this binary was built against, which is the declaration `schema_gaps` checks.
@@ -2908,5 +3416,150 @@ mod postgres_tests {
         );
         let kept = bounty_by_chain_id(&pool, &chain_id).await.unwrap().unwrap();
         assert_eq!(Some(kept.id), a.or(b).map(|x| x.id));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Postgres"]
+    async fn pg_a_gateway_day_replaces_itself_and_the_oracle_reads_as_a_gateway() {
+        let pool = test_pool().await;
+        ensure_gateway_qos_tables(&pool).await.unwrap();
+        ensure_qos_day_tables(&pool).await.unwrap();
+        let gw = unique("gw");
+        let day = 20_423;
+        let row = |indexer: &str, attempts: f64| GatewayIndexerDay {
+            gateway: gw.clone(),
+            indexer: indexer.into(),
+            day,
+            attempts,
+            failed: Some(1.0),
+            latency_p95_ms: Some(120.0),
+            ..Default::default()
+        };
+        let meta = GatewayDayMeta {
+            source: "test".into(),
+            coverage_state: Some("partial".into()),
+            coverage_issues: vec!["collection_gap".into()],
+            ..Default::default()
+        };
+        let dep = |deployment: &str| GatewayIndexerDay {
+            deployment: deployment.into(),
+            chain: "mainnet".into(),
+            failure_counts: Some(serde_json::json!({"timeout": "1"})),
+            ..row("0xa", 3.0)
+        };
+        write_gateway_day(
+            &pool,
+            &gw,
+            day,
+            &meta,
+            &[row("0xa", 10.0), row("0xb", 5.0)],
+            Some(&[dep("QmOld"), dep("QmKept")]),
+        )
+        .await
+        .unwrap();
+        // A second read of the same day leaves only its own rows; without deployments it leaves
+        // the stored ones alone.
+        write_gateway_day(&pool, &gw, day, &meta, &[row("0xa", 12.0)], None)
+            .await
+            .unwrap();
+        let stored: Vec<_> = gateway_network_day(&pool, day)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.gateway == gw)
+            .collect();
+        assert_eq!(stored, vec![row("0xa", 12.0)]);
+        let deps: Vec<_> = gateway_deployment_day(&pool, "0xa", day)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.gateway == gw)
+            .collect();
+        assert_eq!(deps.len(), 2);
+        assert_eq!(
+            deps[0].failure_counts,
+            Some(serde_json::json!({"timeout": "1"}))
+        );
+        write_gateway_day(
+            &pool,
+            &gw,
+            day,
+            &meta,
+            &[row("0xa", 12.0)],
+            Some(&[dep("QmKept")]),
+        )
+        .await
+        .unwrap();
+        let deps = gateway_deployment_day(&pool, "0xa", day).await.unwrap();
+        assert_eq!(deps.iter().filter(|r| r.gateway == gw).count(), 1);
+
+        let days = gateway_days(&pool, day, day).await.unwrap();
+        let d = days.iter().find(|d| d.gateway == gw).unwrap();
+        assert_eq!((d.day, d.indexers, d.deployments_read), (day, 1, true));
+        assert_eq!(d.meta, meta);
+        let mine = gateway_indexer_days(&pool, "0xa", day, day).await.unwrap();
+        assert_eq!(mine.iter().filter(|r| r.gateway == gw).count(), 1);
+
+        let indexer = unique("0xoracle");
+        sqlx::query(
+            "INSERT INTO qos_indexer_day (indexer, day, query_count, num_200, success_rate, \
+             latency_ms, blocks_behind, total_query_fees, buckets, bad_buckets, gateways) \
+             VALUES ($1, $2, 100, 90, 0.9, 250, 3, 0.4, 288, 0, '0xgw')",
+        )
+        .bind(&indexer)
+        .bind(qos_date(day))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let oracle = foundation_oracle_day(&pool, day).await.unwrap();
+        let o = oracle.iter().find(|r| r.indexer == indexer).unwrap();
+        assert_eq!(o.failed, Some(10.0));
+        assert_eq!((o.latency_mean_ms, o.latency_p95_ms), (Some(250.0), None));
+        assert_eq!((o.blocks_behind_mean, o.lag_p95_seconds), (Some(3.0), None));
+
+        for (gateway, q, lat) in [("0xg1", 30.0, 100.0), ("0xg2", 10.0, 500.0)] {
+            sqlx::query(
+                "INSERT INTO qos_allocation_day (indexer, deployment, chain, gateway, day, \
+                 query_count, num_200, latency_ms, blocks_behind, total_query_fees, buckets) \
+                 VALUES ($1, 'QmD', 'mainnet', $2, $3, $4, $4, $5, NULL, 0.1, 1)",
+            )
+            .bind(&indexer)
+            .bind(gateway)
+            .bind(qos_date(day))
+            .bind(q)
+            .bind(lat)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let deps = foundation_oracle_deployments(&pool, day).await.unwrap();
+        let d = deps.iter().find(|r| r.indexer == indexer).unwrap();
+        // Two oracle gateway ids fold into one row, latency weighted by queries.
+        assert_eq!((d.attempts, d.failed), (40.0, Some(0.0)));
+        assert_eq!(d.latency_mean_ms, Some(200.0));
+        assert_eq!(d.blocks_behind_mean, None);
+        assert_eq!(qos_day_settled(&pool, 1).await.unwrap(), None);
+
+        write_gateway_document(
+            &pool,
+            &gw,
+            "constraints",
+            "test",
+            &serde_json::json!({"v": 1}),
+        )
+        .await
+        .unwrap();
+        write_gateway_document(
+            &pool,
+            &gw,
+            "constraints",
+            "test",
+            &serde_json::json!({"v": 2}),
+        )
+        .await
+        .unwrap();
+        let docs = gateway_documents(&pool).await.unwrap();
+        let doc = docs.iter().find(|d| d.gateway == gw).unwrap();
+        assert_eq!(doc.document, serde_json::json!({"v": 2}));
     }
 }

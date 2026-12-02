@@ -46,6 +46,8 @@ pub fn live_jobs(
     let pool_for_warm = pool.clone();
     let pool_for_support = pool.clone();
     let ext_for_support = ext.clone();
+    let pool_for_gateways = pool.clone();
+    let ext_for_gateways = ext.clone();
     {
         // Every two minutes, as the platform schedule had it. Writes into the process's own store
         // rather than Redis, because the route that reads it is in this process.
@@ -170,6 +172,39 @@ pub fn live_jobs(
                 }),
             )
             .staggered(mins(8)),
+        );
+    }
+
+    // Each gateway's own QoS account, side by side. Hourly, though the days are whole UTC days,
+    // because the last hours of a day land late on both sources. Ours alone, like the mirror above;
+    // the Foundation's half reads `qos_indexer_day`, so it touches no nest either.
+    if let Some(pool) = pool_for_gateways {
+        let ext = ext_for_gateways;
+        jobs.push(
+            JobDef::every(
+                "ingest-gateway-qos",
+                mins(60),
+                Arc::new(move |_ctx| {
+                    let graphops = kittiwake_ingest::gateway_qos::GraphOps { ext: ext.clone() };
+                    let foundation =
+                        kittiwake_ingest::gateway_qos::FoundationOracle { pool: pool.clone() };
+                    let pool = pool.clone();
+                    Box::pin(async move {
+                        let today = chrono::Utc::now().timestamp().div_euclid(86_400);
+                        kittiwake_ingest::gateway_qos::ingest(
+                            &pool,
+                            &[&foundation, &graphops],
+                            today,
+                        )
+                        .await
+                        .map(|i| JobOutcome {
+                            rows_written: i.rows,
+                        })
+                        .map_err(|e| e.to_string())
+                    })
+                }),
+            )
+            .staggered(mins(26)),
         );
     }
 
@@ -569,6 +604,7 @@ mod tests {
             ("refresh-chain-health", 30, 6),
             ("reconcile-bounties", 10, 9),
             ("ingest-graph-support", 720, 8),
+            ("ingest-gateway-qos", 60, 26),
             ("prune-cron-runs", 60, 41),
         ];
         let fires = |period: u64, offset: u64| -> Vec<u64> {
@@ -613,6 +649,7 @@ mod tests {
             ("refresh-chain-health", mins(30), mins(6)),
             ("reconcile-bounties", mins(10), mins(9)),
             ("ingest-graph-support", mins(720), mins(8)),
+            ("ingest-gateway-qos", mins(60), mins(26)),
             ("prune-cron-runs", mins(60), mins(41)),
         ];
         for (i, a) in names_and_offsets.iter().enumerate() {

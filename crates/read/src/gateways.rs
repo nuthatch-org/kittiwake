@@ -20,11 +20,17 @@ pub struct Gateway {
     /// The selection rules the gateway publishes, in its words.
     pub requirements: &'static [&'static str],
     pub source: &'static str,
+    /// Where its per-indexer QoS is read from by `ingest-gateway-qos`; `None` where none is kept.
+    pub qos: Option<&'static str>,
 }
+
+pub const FOUNDATION: &str = "foundation";
+pub const GRAPHOPS: &str = "graphops";
+pub const LODESTAR: &str = "lodestar";
 
 pub const GATEWAYS: &[Gateway] = &[
     Gateway {
-        id: "foundation",
+        id: FOUNDATION,
         name: "The Graph Foundation",
         senders: &[
             "0x6aa2ace7ec77c06c1dab1b0afac9d56d9c9d0e50",
@@ -34,9 +40,10 @@ pub const GATEWAYS: &[Gateway] = &[
         indexer_page: None,
         requirements: &[],
         source: "https://thegraph.com/docs/en/gateways/subgraphs/supply-side/overview/",
+        qos: Some("the QoS oracle's DataEdge on Gnosis, through the qos nest"),
     },
     Gateway {
-        id: "graphops",
+        id: GRAPHOPS,
         name: "GraphOps",
         senders: &[
             "0xdd6a6f76eb36b873c1c184e8b9b9e762fe216490",
@@ -51,9 +58,10 @@ pub const GATEWAYS: &[Gateway] = &[
             "no more than 30 minutes behind chain head for latest-data queries",
         ],
         source: "https://indexer-portal.graphops.xyz/setup",
+        qos: Some(kittiwake_ext::gateway_qos::GRAPHOPS_QOS_API),
     },
     Gateway {
-        id: "lodestar",
+        id: LODESTAR,
         name: "Lodestar",
         senders: &[
             "0x7d14ae5f20cc2f6421317386aa8e79e8728353d9",
@@ -63,6 +71,7 @@ pub const GATEWAYS: &[Gateway] = &[
         indexer_page: None,
         requirements: &[],
         source: "https://github.com/nuthatch-org/gib",
+        qos: None,
     },
 ];
 
@@ -77,6 +86,10 @@ pub fn gateway_of(payer: &str) -> Option<&'static Gateway> {
     GATEWAYS
         .iter()
         .find(|g| g.senders.contains(&payer.as_str()))
+}
+
+pub fn by_id(id: &str) -> Option<&'static Gateway> {
+    GATEWAYS.iter().find(|g| g.id == id)
 }
 
 fn id_of(payer: &str) -> &'static str {
@@ -117,6 +130,7 @@ fn describe(g: &Gateway) -> Value {
         "aggregator": g.aggregator,
         "requirements": g.requirements,
         "source": g.source,
+        "qos": g.qos,
     })
 }
 
@@ -139,6 +153,7 @@ fn describe_id(id: &str) -> Value {
             "aggregator": null,
             "requirements": [],
             "source": null,
+            "qos": null,
         }),
     }
 }

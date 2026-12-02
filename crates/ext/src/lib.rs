@@ -5,6 +5,7 @@
 //! must not, on failure, quietly serve yesterday's price as today's. It reports the failure and the
 //! panel shows a gap, exactly as a nest route would.
 
+pub mod gateway_qos;
 pub mod substreams;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -59,6 +60,8 @@ pub struct Ext {
     graph_support_url: String,
     graph_support_comments_url: String,
     graph_support_templates_url: String,
+    graphops_portal_url: String,
+    graphops_api_url: String,
     /// Read access to nuthatch-org/graph-support, which is private. Without it every mirror read
     /// is a 404.
     github_token: Option<String>,
@@ -90,6 +93,8 @@ impl Ext {
             graph_support_url: GRAPH_SUPPORT.to_string(),
             graph_support_comments_url: GRAPH_SUPPORT_COMMENTS.to_string(),
             graph_support_templates_url: GRAPH_SUPPORT_TEMPLATES.to_string(),
+            graphops_portal_url: gateway_qos::GRAPHOPS_PORTAL.to_string(),
+            graphops_api_url: gateway_qos::GRAPHOPS_QOS_API.to_string(),
             github_token: None,
         }
     }
@@ -209,6 +214,134 @@ impl Ext {
     pub fn with_graph_support_templates_url(mut self, url: impl Into<String>) -> Self {
         self.graph_support_templates_url = url.into();
         self
+    }
+
+    /// Point the GraphOps reads at stand-ins. Tests only.
+    pub fn with_graphops_urls(mut self, api: impl Into<String>, portal: impl Into<String>) -> Self {
+        self.graphops_api_url = api.into();
+        self.graphops_portal_url = portal.into();
+        self
+    }
+
+    async fn graphops_get(
+        &self,
+        url: String,
+        query: &[(&str, String)],
+        rsc: bool,
+    ) -> Result<String, gateway_qos::GraphOpsError> {
+        let http =
+            |e: reqwest::Error| gateway_qos::GraphOpsError::Http(e.without_url().to_string());
+        let mut req = self.http.get(url).query(query);
+        if rsc {
+            req = req.header("RSC", "1");
+        }
+        let resp = req.send().await.map_err(http)?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(http)?;
+        if !status.is_success() {
+            return Err(gateway_qos::problem(status.as_u16(), &body));
+        }
+        Ok(body)
+    }
+
+    /// Every indexer the GraphOps gateway measured over one whole UTC day, every page.
+    pub async fn graphops_indexer_day(
+        &self,
+        day: chrono::NaiveDate,
+    ) -> Result<gateway_qos::IndexerDay, gateway_qos::GraphOpsError> {
+        let url = format!("{}/v1/indexers", self.graphops_api_url);
+        let query = gateway_qos::day_query(day);
+        let first: gateway_qos::IndexerPage = gateway_qos::decode(
+            "indexers",
+            &self.graphops_get(url.clone(), &query, false).await?,
+        )?;
+        // The API answers for the window it was asked for or refuses; anything else is not this day.
+        let start = day.and_time(chrono::NaiveTime::MIN).and_utc();
+        if first.meta.from != start || first.meta.to != start + chrono::Duration::days(1) {
+            return Err(gateway_qos::GraphOpsError::Decode(
+                "indexers",
+                format!(
+                    "asked for {day}, answered for {} to {}",
+                    first.meta.from, first.meta.to
+                ),
+            ));
+        }
+        let mut indexers = first.items;
+        let mut cursor = first.next_cursor;
+        while let Some(c) = cursor {
+            let mut q = query.clone();
+            q.push(("cursor", c));
+            let page: gateway_qos::IndexerPage = gateway_qos::decode(
+                "indexers",
+                &self.graphops_get(url.clone(), &q, false).await?,
+            )?;
+            indexers.extend(page.items);
+            cursor = page.next_cursor;
+        }
+        Ok(gateway_qos::IndexerDay {
+            meta: first.meta,
+            indexers,
+        })
+    }
+
+    /// One indexer's deployments over the same day, pinned to the view the indexer list was read in.
+    pub async fn graphops_deployment_day(
+        &self,
+        indexer: &str,
+        day: chrono::NaiveDate,
+        view_token: &str,
+    ) -> Result<Vec<gateway_qos::DeploymentEntry>, gateway_qos::GraphOpsError> {
+        let url = format!(
+            "{}/v1/indexers/{indexer}/deployments",
+            self.graphops_api_url
+        );
+        let query = gateway_qos::day_query(day);
+        let mut first = query.clone();
+        first.push(("view_token", view_token.to_string()));
+        let page: gateway_qos::DeploymentPage = gateway_qos::decode(
+            "deployments",
+            &self.graphops_get(url.clone(), &first, false).await?,
+        )?;
+        let mut items = page.items;
+        let mut cursor = page.next_cursor;
+        // The API takes a cursor or a view token, not both; the cursor carries the view.
+        while let Some(c) = cursor {
+            let mut q = query.clone();
+            q.push(("cursor", c));
+            let page: gateway_qos::DeploymentPage = gateway_qos::decode(
+                "deployments",
+                &self.graphops_get(url.clone(), &q, false).await?,
+            )?;
+            items.extend(page.items);
+            cursor = page.next_cursor;
+        }
+        Ok(items)
+    }
+
+    pub async fn graphops_constraints(
+        &self,
+    ) -> Result<gateway_qos::Constraints, gateway_qos::GraphOpsError> {
+        let api = &self.graphops_api_url;
+        let version = gateway_qos::decode(
+            "version",
+            &self
+                .graphops_get(format!("{api}/v1/version"), &[], false)
+                .await?,
+        )?;
+        let blocklist = gateway_qos::decode(
+            "blocklist",
+            &self
+                .graphops_get(format!("{api}/v1/blocklist"), &[], false)
+                .await?,
+        )?;
+        Ok(gateway_qos::Constraints { version, blocklist })
+    }
+
+    pub async fn graphops_changelog(
+        &self,
+    ) -> Result<Vec<gateway_qos::ChangelogEntry>, gateway_qos::GraphOpsError> {
+        let url = format!("{}/changelog", self.graphops_portal_url);
+        gateway_qos::parse_changelog(&self.graphops_get(url, &[], true).await?)
     }
 
     /// The issue forms, as the YAML the repository holds.

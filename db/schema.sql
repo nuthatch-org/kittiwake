@@ -640,3 +640,70 @@ CREATE TABLE IF NOT EXISTS qos_allocation_day (
   PRIMARY KEY (indexer, deployment, chain, gateway, day)
 );
 CREATE INDEX IF NOT EXISTS qos_allocation_day_deployment ON qos_allocation_day (deployment, day);
+
+-- Each gateway's own account of the indexers it routes to, per UTC day. `source` says where the day
+-- was read: the GraphOps Indexer Portal, or `qos_indexer_day` for the Foundation's oracle. Gateways
+-- publish different statistics, so each fills its own columns and leaves the rest null.
+CREATE TABLE IF NOT EXISTS gateway_qos_day (
+  gateway     TEXT NOT NULL,
+  day         DATE NOT NULL,
+  source      TEXT NOT NULL,
+  indexers           INTEGER NOT NULL,
+  -- Per-deployment rows were read for this day; older days carry the indexer totals only.
+  deployments_read   BOOLEAN NOT NULL,
+  -- The source's own verdict on the day: GraphOps' `coverage.state` and `collection.status`.
+  coverage_state     TEXT,
+  coverage_issues    TEXT,
+  collection_status  TEXT,
+  metrics_version    TEXT,
+  -- The source will not change the day again, so it is not read a second time.
+  final              BOOLEAN NOT NULL,
+  fetched_at         TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (gateway, day)
+);
+
+CREATE TABLE IF NOT EXISTS gateway_indexer_qos_day (
+  gateway             TEXT NOT NULL,
+  indexer             TEXT NOT NULL,
+  day                 DATE NOT NULL,
+  attempts            DOUBLE PRECISION NOT NULL,
+  failed              DOUBLE PRECISION,
+  acceptance_rate     DOUBLE PRECISION,
+  latency_p95_ms      DOUBLE PRECISION,
+  latency_mean_ms     DOUBLE PRECISION,
+  lag_p95_seconds     DOUBLE PRECISION,
+  blocks_behind_mean  DOUBLE PRECISION,
+  fees_grt            DOUBLE PRECISION,
+  failure_counts      JSONB,
+  PRIMARY KEY (gateway, indexer, day)
+);
+CREATE INDEX IF NOT EXISTS gateway_indexer_qos_day_indexer ON gateway_indexer_qos_day (indexer, day);
+
+-- The same, per deployment. `chain` is '' when the source named none or more than one.
+CREATE TABLE IF NOT EXISTS gateway_deployment_qos_day (
+  gateway             TEXT NOT NULL,
+  indexer             TEXT NOT NULL,
+  deployment          TEXT NOT NULL,
+  chain               TEXT NOT NULL,
+  day                 DATE NOT NULL,
+  attempts            DOUBLE PRECISION NOT NULL,
+  failed              DOUBLE PRECISION,
+  acceptance_rate     DOUBLE PRECISION,
+  latency_p95_ms      DOUBLE PRECISION,
+  latency_mean_ms     DOUBLE PRECISION,
+  lag_p95_seconds     DOUBLE PRECISION,
+  blocks_behind_mean  DOUBLE PRECISION,
+  fees_grt            DOUBLE PRECISION,
+  failure_counts      JSONB,
+  PRIMARY KEY (gateway, indexer, deployment, chain, day)
+);
+
+-- What a gateway publishes beside its QoS (constraints, changelog), kept as published.
+CREATE TABLE IF NOT EXISTS gateway_document (
+  gateway     TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  source      TEXT NOT NULL,
+  document    JSONB NOT NULL,
+  fetched_at  TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (gateway, kind)
+);
