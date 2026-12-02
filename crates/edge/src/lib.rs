@@ -1365,6 +1365,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/provisions", get(handlers::provisions))
         .route("/api/provisions/detail", get(handlers::provision_detail))
         .route("/api/payments", get(handlers::payments))
+        .route("/api/gateways", get(handlers::gateways))
+        .route(
+            "/api/indexer/{address}/gateways",
+            get(handlers::indexer_gateways),
+        )
         .route("/api/poi", get(handlers::poi))
         // Activity
         .route("/api/delegation-events", get(handlers::delegation_events))

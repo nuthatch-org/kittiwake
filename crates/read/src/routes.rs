@@ -1184,6 +1184,102 @@ pub async fn payments(ctx: &ReadCtx, receiver: Option<&str>) -> Result<Read, Api
     .await
 }
 
+/// `/api/gateways`: query fees, collections, indexers paid and Graph Tally escrow per gateway, and
+/// the daily series over the last `days`. See [`crate::gateways`] for how a payer gets a name.
+pub async fn gateways(ctx: &ReadCtx, days: i64) -> Result<Read, ApiError> {
+    let days = days.clamp(1, 365);
+    let parts = vec![
+        Part::rows(
+            "collections",
+            NestId::Alloc,
+            addr_or_400!(sql::gateway_collections_sql(None), "address"),
+        ),
+        Part::rows("daily", NestId::Alloc, sql::gateway_daily_sql()),
+        Part::rows(
+            "escrow",
+            NestId::Alloc,
+            addr_or_400!(sql::gateway_escrow_sql(None), "address"),
+        ),
+    ];
+    let inner = many(parts, T_FOLD);
+    let fetch: Fetcher = Arc::new(move |gate, lane| {
+        let inner = inner.clone();
+        Box::pin(async move {
+            let (v, p) = inner(gate, lane).await?;
+            let arr = |k: &str| {
+                v.get(k)
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            Ok((
+                crate::gateways::network(
+                    &arr("collections"),
+                    &arr("daily"),
+                    &arr("escrow"),
+                    unix_now(),
+                    days,
+                ),
+                p,
+            ))
+        })
+    });
+
+    ctx.cached(
+        "gateways",
+        NestId::Alloc,
+        serde_json::json!({ "days": days }),
+        CachePolicy::from_poll_interval(cadence::SLOW),
+        fetch,
+    )
+    .await
+}
+
+/// `/api/indexer/{address}/gateways`: this indexer's query fees and escrow per gateway, and whether
+/// a gateway that funds it has had nothing collected in [`crate::gateways::QUIET_AFTER_SECS`].
+pub async fn indexer_gateways(ctx: &ReadCtx, address: &str) -> Result<Read, ApiError> {
+    let parts = vec![
+        Part::rows(
+            "collections",
+            NestId::Alloc,
+            addr_or_400!(sql::gateway_collections_sql(Some(address)), "address"),
+        ),
+        Part::rows(
+            "escrow",
+            NestId::Alloc,
+            addr_or_400!(sql::gateway_escrow_sql(Some(address)), "address"),
+        ),
+    ];
+    let inner = many(parts, T_FOLD);
+    let addr = address.to_string();
+    let fetch: Fetcher = Arc::new(move |gate, lane| {
+        let inner = inner.clone();
+        let addr = addr.clone();
+        Box::pin(async move {
+            let (v, p) = inner(gate, lane).await?;
+            let arr = |k: &str| {
+                v.get(k)
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            Ok((
+                crate::gateways::indexer(&addr, &arr("collections"), &arr("escrow"), unix_now()),
+                p,
+            ))
+        })
+    });
+
+    ctx.cached(
+        "indexer_gateways",
+        NestId::Alloc,
+        serde_json::json!({ "address": address }),
+        indexer_page(cadence::SLOW),
+        fetch,
+    )
+    .await
+}
+
 /// `/api/poi`: which deployments the network agrees on, and which it does not.
 ///
 /// **Two shapes, one route.** Without `deployment` this is the overview, `{ summary, deployments }`.

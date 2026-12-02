@@ -207,6 +207,14 @@ const SUMMARIES: &[Operation] = &[
         "/api/payments",
         "Query-fee collections and RAV redemptions.",
     ),
+    op(
+        "/api/gateways",
+        "Query fees, collections, indexers paid and Graph Tally escrow per subgraph gateway, with a daily series.",
+    ),
+    op(
+        "/api/indexer/{address}/gateways",
+        "One indexer's query fees and escrow per subgraph gateway, and which funding gateways have had nothing collected in 30 days.",
+    ),
     op("/api/poi", "Proof-of-indexing consensus across indexers."),
     op(
         "/api/developer-activity",

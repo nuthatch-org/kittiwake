@@ -902,6 +902,37 @@ pub async fn payments(
 }
 
 #[derive(serde::Deserialize)]
+pub struct GatewaysQuery {
+    #[serde(default = "d_gateway_days")]
+    pub days: i64,
+}
+fn d_gateway_days() -> i64 {
+    90
+}
+
+pub async fn gateways(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<GatewaysQuery>,
+) -> Result<Response, ErrorResponse> {
+    budget!(st, peer, headers);
+    Ok(envelope(routes::gateways(&st.read, q.days).await?))
+}
+
+pub async fn indexer_gateways(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(address): Path<String>,
+) -> Result<Response, ErrorResponse> {
+    budget!(st, peer, headers);
+    Ok(envelope(
+        routes::indexer_gateways(&st.read, &addr(&address)).await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
 pub struct PoiQuery {
     pub deployment: Option<String>,
     #[serde(default = "d_poi_first")]

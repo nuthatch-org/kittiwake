@@ -161,6 +161,11 @@ fn alloc(q: &mut Set) {
     q.add("payments.receiver_transactions", l, &format!("{routes} payments ?receiver="), sql::escrow_transactions_sql(Some(IX), 100));
     q.add("payments.receiver_tally", l, &format!("{routes} payments ?receiver="), sql::tally_collected_sql(Some(IX), 50));
     q.add("payments.receiver_by_payer", l, &format!("{routes} payments ?receiver="), sql::tally_by_payer_sql(Some(IX)));
+    q.add("gateways.collections", l, &format!("{routes} gateways (/api/gateways)"), sql::gateway_collections_sql(None));
+    q.add("gateways.daily", l, &format!("{routes} gateways"), s(&sql::gateway_daily_sql()));
+    q.add("gateways.escrow", l, &format!("{routes} gateways"), sql::gateway_escrow_sql(None));
+    q.add("gateways.indexer_collections", l, &format!("{routes} indexer_gateways (/api/indexer/{{address}}/gateways)"), sql::gateway_collections_sql(Some(IX)));
+    q.add("gateways.indexer_escrow", l, &format!("{routes} indexer_gateways"), sql::gateway_escrow_sql(Some(IX)));
     q.add("poi.overview", l, &format!("{routes} poi (/api/poi)"), sql::poi_allocations_sql(None, 1000));
     q.add("poi.deployment", l, &format!("{routes} poi ?deployment="), sql::poi_allocations_sql(Some(DEP), 1000));
 

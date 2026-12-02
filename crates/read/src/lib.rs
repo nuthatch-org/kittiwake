@@ -9,6 +9,7 @@ pub mod census;
 pub mod concentration;
 pub mod dips_agreements;
 pub mod directory;
+pub mod gateways;
 pub mod graft;
 pub mod grt_substreams;
 pub mod indexing_status;

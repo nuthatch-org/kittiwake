@@ -237,6 +237,11 @@ pub mod coverage {
     /// Every entry here is a thing somebody chose. Empty would be better; a long list is a smell.
     pub const UNCHECKED: &[(&str, Excused, &str)] = &[
         (
+            "/api/gateways",
+            Excused::Entirely,
+            "the incumbent has no such route. It folds the same tally and escrow tables /api/payments reads, which parity does compare; the payer-to-gateway labelling is tested in `kittiwake_read::gateways`",
+        ),
+        (
             "/api/provisions/detail",
             Excused::Entirely,
             "the incumbent has no such route. Its thaw requests and activity are nest folds checked against HorizonStaking's own thaw request lists and tokensThawing when it was written; the rest is contract reads, which parity cannot compare either",
