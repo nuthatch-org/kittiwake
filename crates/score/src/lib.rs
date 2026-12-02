@@ -220,7 +220,9 @@ fn score_self_stake(grt: f64) -> i32 {
     )
 }
 
-fn score_cut_stability(last_update: i64, cooldown: i64, reward_cut_ppm: f64, now: i64) -> i32 {
+/// `cut_percent` is the effective cut where known, as for Delegator Cut. On the raw figure, an
+/// indexer whose own stake dwarfs its delegation was capped for a cut its delegators do not pay.
+fn score_cut_stability(last_update: i64, cooldown: i64, cut_percent: f64, now: i64) -> i32 {
     let inner = || -> i32 {
         let days = (now - last_update) as f64 / 86_400.0;
         let mut s = if days >= 180.0 {
@@ -244,10 +246,10 @@ fn score_cut_stability(last_update: i64, cooldown: i64, reward_cut_ppm: f64, now
 
     // A hundred-percent reward cut is perfectly stable and perfectly useless to a delegator. Hard
     // cap it, or "never changes" becomes a way to score well while paying nothing.
-    if reward_cut_ppm >= 1_000_000.0 {
+    if cut_percent >= 100.0 {
         return 5;
     }
-    if reward_cut_ppm >= 900_000.0 {
+    if cut_percent >= 90.0 {
         return inner().min(30);
     }
     inner()
@@ -461,7 +463,9 @@ pub fn calculate(input: &Input) -> Score {
         cut_stability: score_cut_stability(
             input.last_delegation_parameter_update,
             input.delegator_parameter_cooldown,
-            input.reward_cut_ppm,
+            input
+                .effective_cut_percent
+                .unwrap_or(input.reward_cut_ppm / 10_000.0),
             input.now,
         ),
         allocation_efficiency: score_allocation_efficiency(
@@ -824,5 +828,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_greedy_cut_cap_reads_the_effective_cut() {
+        let mut i = base();
+        i.reward_cut_ppm = 900_000.0;
+        assert_eq!(calculate(&i).breakdown.cut_stability, 30);
+
+        i.effective_cut_percent = Some(9.45);
+        assert_eq!(calculate(&i).breakdown.cut_stability, 100);
+
+        i.reward_cut_ppm = 1_000_000.0;
+        i.effective_cut_percent = Some(100.0);
+        assert_eq!(calculate(&i).breakdown.cut_stability, 5);
     }
 }
