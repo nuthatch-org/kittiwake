@@ -60,7 +60,8 @@ if [ "$REMOVE" = 0 ]; then
   if [ -n "${PATTERNS:-}" ]; then
     IFS=',' read -r -a PLIST <<< "$PATTERNS"
     PQ=$(printf '"%s", ' "${PLIST[@]}")
-    TOML="$TOML$(printf 'allowed_origin_patterns = [%s]\n' "${PQ%, }")"
+    # $(...) strips TOML's trailing newline, so without this the key joins the line above.
+    TOML="$TOML"$'\n'"allowed_origin_patterns = [${PQ%, }]"
     echo "and, by shape: ${PLIST[*]}"
   fi
 fi
@@ -95,6 +96,14 @@ else
 fi
 # The sections that must survive a rewrite of a different one. `[nest]` carries the credentials.
 grep -q '^\[nest\]' "$TMP" || { echo "[nest] did not survive; nothing installed" >&2; rm -f "$TMP"; exit 1; }
+
+# Checked with the running binary before the restart, as install.sh does: a config it refuses
+# otherwise takes the service down in a restart loop.
+ENVFILE=$(sed -n 's/^EnvironmentFile=-\{0,1\}//p' /etc/systemd/system/kittiwake.service | head -n1)
+ENVARGS=()
+[ -n "$ENVFILE" ] && [ -r "$ENVFILE" ] && ENVARGS=(--env-file "$ENVFILE")
+KITTIWAKE_CONFIG="$TMP" /opt/kittiwake/bin/kittiwake --check-config ${ENVARGS[@]+"${ENVARGS[@]}"} \
+  || { echo "kittiwake refuses the rewritten config; nothing installed" >&2; rm -f "$TMP"; exit 1; }
 
 install -m 0640 -o root -g kittiwake "$TMP" "$CFG"
 rm -f "$TMP"
