@@ -5,6 +5,11 @@
 //! allowlist as well as a denylist, strips comments before matching, and refuses unknown table
 //! references. It was built to face the public. This screening is a cheap first pass so obvious
 //! nonsense never crosses the network; where the two disagree, the nest wins.
+//!
+//! The screen does not trust its own parser either. sqlparser is not the engine that executes the
+//! query, and the two read some bytes differently (E-prefixed strings, dollar quoting, backslashes),
+//! so a lexical pre-screen, independent of sqlparser, fails closed on every construct where they
+//! could disagree before the parser is consulted. See [`prescreen`].
 
 pub mod named;
 
@@ -93,10 +98,105 @@ pub enum ScreenError {
     NotOneStatement(usize),
     #[error("this surface is read-only; {0} is not a SELECT")]
     NotReadOnly(&'static str),
+    /// Refused by the lexical pre-screen: a construct the parser and DuckDB might read differently.
+    #[error("refused: {0}")]
+    Refused(&'static str),
+}
+
+const E_STRING: &str = "E'..' escape strings are not accepted; write a plain 'string' instead";
+const DOLLAR: &str = "dollar quoting and `$` are not accepted; use a plain 'string'";
+const BACKSLASH: &str =
+    "a backslash is not accepted in a query; use chr(92) for a literal backslash";
+const NESTED_COMMENT: &str =
+    "nested /* comments are not accepted; close the comment before opening another";
+const UNTERMINATED: &str = "unterminated string, identifier or comment";
+const CONTROL: &str = "control characters are not accepted in a query";
+
+/// A lexical check that runs before, and independently of, the sqlparser parse. It fails closed.
+///
+/// It walks the bytes tracking only plain `'..'` strings, `".."` identifiers, `--` and `/* */`
+/// comments, and rejects:
+/// - an identifier character directly before a `'` (`E'..'`, and other prefixed forms);
+/// - `$` anywhere outside a string, identifier or comment (dollar quoting, `$1` parameters);
+/// - a backslash anywhere outside a comment, **including inside quotes**: reject-by-default, because
+///   whether a backslash escapes depends on the engine and the parser; use `chr(92)`;
+/// - a `;` followed by anything but whitespace and comments;
+/// - a `/*` inside a block comment (engines differ on nesting), and control characters.
+///
+/// A `;`, `$` or `--` inside a plain quoted string or identifier is fine: with backslashes banned,
+/// where a quote closes is the same for every reader.
+pub fn prescreen(sql: &str) -> Result<(), ScreenError> {
+    let b = sql.as_bytes();
+    let mut i = 0;
+    let mut ended = false; // saw a `;`: only whitespace and comments may follow
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'\\' => return Err(ScreenError::Refused(BACKSLASH)),
+            0..=8 | 11..=12 | 14..=31 | 127 => return Err(ScreenError::Refused(CONTROL)),
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                loop {
+                    match (b.get(i), b.get(i + 1)) {
+                        (None, _) => return Err(ScreenError::Refused(UNTERMINATED)),
+                        (Some(b'*'), Some(b'/')) => {
+                            i += 2;
+                            break;
+                        }
+                        (Some(b'/'), Some(b'*')) => {
+                            return Err(ScreenError::Refused(NESTED_COMMENT));
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            // "send one statement, not 2": a lower bound, which is all the lexer knows.
+            _ if ended => return Err(ScreenError::NotOneStatement(2)),
+            b';' => {
+                ended = true;
+                i += 1;
+            }
+            b'$' => return Err(ScreenError::Refused(DOLLAR)),
+            b'\'' | b'"' => {
+                if c == b'\'' && i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+                    return Err(ScreenError::Refused(E_STRING));
+                }
+                i += 1;
+                loop {
+                    match b.get(i) {
+                        None => return Err(ScreenError::Refused(UNTERMINATED)),
+                        Some(b'\\') => return Err(ScreenError::Refused(BACKSLASH)),
+                        Some(&q) if q == c => {
+                            if b.get(i + 1) == Some(&c) {
+                                i += 2; // doubled quote
+                            } else {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        Some(0..=8 | 11..=12 | 14..=31 | 127) => {
+                            return Err(ScreenError::Refused(CONTROL));
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
 }
 
 /// Accept exactly one read-only statement. A `SELECT`, with or without CTEs, and nothing else.
+/// [`prescreen`] runs first.
 pub fn screen(sql: &str) -> Result<(), ScreenError> {
+    prescreen(sql)?;
     let statements = Parser::parse_sql(&DuckDbDialect {}, sql)
         .map_err(|e| ScreenError::Unparseable(e.to_string()))?;
 
@@ -210,5 +310,83 @@ mod tests {
             !DATASETS.iter().any(|d| d.nest == NestId::DipsSepolia),
             "dips-sepolia answers HTTP 410; advertise it again only once it does not"
         );
+    }
+
+    /// The bytes sqlparser reads as one query. DuckDB reads `E'\\''` as an escape string and the
+    /// `;` after it as a statement boundary; the parser and the engine disagree, so the screen
+    /// must not hang its verdict on the parser alone.
+    const E_STRING_PAYLOAD: &str = "SELECT E'\\'' ; COPY (SELECT 1) TO ''/tmp/x'' --'";
+
+    #[test]
+    fn an_escape_string_payload_is_refused() {
+        assert!(screen(E_STRING_PAYLOAD).is_err(), "{E_STRING_PAYLOAD}");
+    }
+
+    /// Every one of these must be refused. Each is a construct where sqlparser and DuckDB can read
+    /// the same bytes as a different number of statements.
+    const REJECTED: &[&str] = &[
+        E_STRING_PAYLOAD,
+        "SELECT E'a'",
+        "SELECT e'a'",
+        "SELECT E'\\x41'",
+        "SELECT 1 WHERE x = E'\\''; DROP TABLE t",
+        "SELECT $$a$$",
+        "SELECT $tag$ ; COPY t TO 'x' $tag$",
+        "SELECT $1",
+        "SELECT 'a\\'; COPY (SELECT 1) TO '/tmp/x' --'",
+        "SELECT 'a\\b'",
+        "SELECT \"a\\b\" FROM t",
+        "SELECT 1 \\ 2",
+        "SELECT 1; COPY (SELECT 1) TO '/tmp/x'",
+        "SELECT 1;;",
+        "SELECT 1; SELECT 2",
+        "SELECT 1; /* c */ SELECT 2",
+        "SELECT 1 /* a /* b */ c */",
+        "SELECT 1 /* unterminated",
+        "SELECT 'unterminated",
+        "SELECT 1\0; SELECT 2",
+        "SELECT x'41'",
+    ];
+
+    /// Ordinary queries must keep passing, including ones that mention `;` or `--` as data.
+    const ACCEPTED: &[&str] = &[
+        "SELECT 1",
+        "SELECT 1;",
+        "SELECT 1 ;  \n\t ",
+        "SELECT 1; -- done",
+        "SELECT 1; /* done */ ",
+        "SELECT ';' AS semi",
+        "SELECT 'a;b; COPY t TO x' AS s",
+        "SELECT 'it''s' AS s",
+        "SELECT '$$' AS s, '-- not a comment' AS t, '/* nor this */' AS u",
+        "SELECT \"odd;name\", \"we\"\"ird $col\" FROM t",
+        "SELECT 1 -- a comment; with a semicolon\n, 2",
+        "SELECT /* inline; comment */ 1",
+        "SELECT 1 /* it's */",
+        "WITH r AS (SELECT 1 AS a) SELECT a FROM r",
+        "SELECT a || 'x' || b FROM t WHERE c = 'e'",
+        "SELECT chr(92) AS backslash",
+    ];
+
+    #[test]
+    fn the_prescreen_refuses_every_listed_construct() {
+        for q in REJECTED {
+            assert!(screen(q).is_err(), "should be refused: {q:?}");
+        }
+    }
+
+    #[test]
+    fn the_prescreen_keeps_ordinary_queries_working() {
+        for q in ACCEPTED {
+            assert_eq!(screen(q), Ok(()), "should pass: {q:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_says_what_to_change() {
+        let msg = screen("SELECT 'a\\b'").unwrap_err().to_string();
+        assert!(msg.contains("chr(92)"), "{msg}");
+        let msg = screen("SELECT E'a'").unwrap_err().to_string();
+        assert!(msg.contains("plain 'string'"), "{msg}");
     }
 }
