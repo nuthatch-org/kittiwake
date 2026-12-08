@@ -101,7 +101,17 @@ pub enum ScreenError {
     /// Refused by the lexical pre-screen: a construct the parser and DuckDB might read differently.
     #[error("refused: {0}")]
     Refused(&'static str),
+    /// Longer than [`MAX_QUERY_BYTES`]; refused before the parser, which recurses per operator.
+    #[error(
+        "that query is {len} bytes; the limit is {max}. Shorten it: select fewer columns, drop repeated terms, or filter in a WHERE"
+    )]
+    TooLong { len: usize, max: usize },
 }
+
+/// The longest query accepted, in bytes. The nest behind this surface caps `/sql` at the same
+/// 16,384, so nothing legitimate is lost, and sqlparser's recursion stays well inside a 2 MiB
+/// worker stack (a flat 100 KiB `1 + 1 + ...` overflowed it).
+pub const MAX_QUERY_BYTES: usize = 16_384;
 
 const E_STRING: &str = "E'..' escape strings are not accepted; write a plain 'string' instead";
 const DOLLAR: &str = "dollar quoting and `$` are not accepted; use a plain 'string'";
@@ -196,6 +206,12 @@ pub fn prescreen(sql: &str) -> Result<(), ScreenError> {
 /// Accept exactly one read-only statement. A `SELECT`, with or without CTEs, and nothing else.
 /// [`prescreen`] runs first.
 pub fn screen(sql: &str) -> Result<(), ScreenError> {
+    if sql.len() > MAX_QUERY_BYTES {
+        return Err(ScreenError::TooLong {
+            len: sql.len(),
+            max: MAX_QUERY_BYTES,
+        });
+    }
     prescreen(sql)?;
     let statements = Parser::parse_sql(&DuckDbDialect {}, sql)
         .map_err(|e| ScreenError::Unparseable(e.to_string()))?;
@@ -388,5 +404,67 @@ mod tests {
         assert!(msg.contains("chr(92)"), "{msg}");
         let msg = screen("SELECT E'a'").unwrap_err().to_string();
         assert!(msg.contains("plain 'string'"), "{msg}");
+    }
+
+    /// A flat `SELECT 1 + 1 + ...` padded to exactly `len` bytes.
+    fn flat(len: usize) -> String {
+        let mut sql = String::from("SELECT 1");
+        while sql.len() + 4 <= len {
+            sql.push_str(" + 1");
+        }
+        while sql.len() < len {
+            sql.push(' ');
+        }
+        sql
+    }
+
+    #[test]
+    fn a_query_at_the_cap_passes_the_length_check() {
+        let sql = flat(MAX_QUERY_BYTES);
+        assert_eq!(sql.len(), MAX_QUERY_BYTES);
+        assert!(!matches!(screen(&sql), Err(ScreenError::TooLong { .. })));
+    }
+
+    #[test]
+    fn one_byte_over_the_cap_is_refused_with_the_limit() {
+        let sql = flat(MAX_QUERY_BYTES + 1);
+        let err = screen(&sql).unwrap_err();
+        assert_eq!(
+            err,
+            ScreenError::TooLong {
+                len: MAX_QUERY_BYTES + 1,
+                max: MAX_QUERY_BYTES
+            }
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("16384") && msg.contains("Shorten"), "{msg}");
+    }
+
+    /// Measured on main: a flat `1 + 1 + ...` of 100 KiB aborted the process on a 2 MiB stack
+    /// (debug build; 64 KiB survived). The refusal must come before the parser sees it.
+    #[test]
+    fn the_overflow_payload_is_refused_before_the_parser_on_a_small_stack() {
+        for len in [100 * 1024, 200 * 1024, 2 * 1024 * 1024] {
+            let sql = flat(len);
+            let result = std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn(move || screen(&sql))
+                .unwrap()
+                .join()
+                .expect("screen overflowed the stack");
+            assert!(matches!(result, Err(ScreenError::TooLong { .. })));
+        }
+    }
+
+    #[test]
+    fn a_query_at_the_cap_parses_on_a_small_stack() {
+        let sql = flat(MAX_QUERY_BYTES);
+        let result = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || screen(&sql))
+            .unwrap()
+            .join()
+            .expect("screen overflowed the stack");
+        assert_eq!(result, Ok(()));
     }
 }
