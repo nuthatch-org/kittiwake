@@ -79,9 +79,11 @@ answered `200` for two hours, because the rewrite list and the parity table were
 had connected. Seven were fixed the same day. What that cost and what now prevents it is in
 [`docs/decisions.md`](docs/decisions.md).
 
-Not built yet, in the migration's own order: `indexing-status`, then the product layer - the Dock,
-the wasm disassembler, the SQL named tier and receipts - and a long tail that wants
-triaging rather than porting.
+Nothing is left to port. `indexing-status`, the Dock, the wasm disassembler and the SQL named tier
+and receipts all answer on this router as of v0.4.0. What remains in Next is decided, not pending:
+the crons, a few routes kept there on purpose, and two deletions. The ledger is in
+[`docs/migration.md`](docs/migration.md). Serving a route here is not the same as the frontend
+forwarding to it; that list is `MIGRATED` in lodestar and is covered there too.
 
 **Push notifications and Lodie were discontinued on 2026-09-06** and are deliberately absent.
 
@@ -125,7 +127,7 @@ cargo clippy --all-targets -- -D warnings
 | `GET /ready` | what every nest says about itself; the frozen archive is reported without judgement |
 | `GET /metrics` | Prometheus, on `metrics_bind` (127.0.0.1:9184) rather than the public listener |
 | `GET /api/network-stats`, `/api/indexers`, `/api/epochs` | nest-backed reads |
-| `GET /api/sql/catalog`, `POST /api/sql/query` | the public SQL surface over five allowlisted datasets |
+| `GET /api/sql/catalog`, `POST /api/sql/query` | the public SQL surface over four allowlisted datasets (`staking`, `dips`, `gns`, `legacy-flows`) |
 | `GET /openapi.json` | the published API, generated from the router |
 
 Every data response carries provenance in the body and in headers: `x-kittiwake-served-from`,
