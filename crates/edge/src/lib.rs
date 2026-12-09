@@ -1404,7 +1404,11 @@ pub fn router(state: AppState) -> Router {
         )
         // The public SQL surface
         .route("/api/sql/catalog", get(get_sql_catalog))
-        .route("/api/sql/query", post(post_sql_query))
+        // 64 KiB: the 16,384-byte query cap, with room for JSON escaping, instead of axum's 2 MB.
+        .route(
+            "/api/sql/query",
+            post(post_sql_query).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/sql/named", get(get_sql_named).post(post_sql_named))
         .route("/api/sql/receipt", post(post_sql_receipt))
         // The long tail's Postgres reads. #67
@@ -3226,6 +3230,39 @@ mod envelope_tests {
                 "{ct} {body}"
             );
         }
+    }
+
+    async fn message_of(resp: Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn an_oversized_sql_query_is_refused_without_reaching_the_parser() {
+        let ct = Some("application/json");
+        // Over the 16,384-byte query cap, under the body limit: screen() refuses it, naming the limit.
+        let long = format!("SELECT 1{}", " + 1".repeat(5000));
+        let body = serde_json::json!({"dataset": "staking", "q": long}).to_string();
+        let resp = send(app(false), req("POST", "/api/sql/query", ct, &body)).await;
+        let (status, msg) = message_of(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("16384"), "{msg}");
+
+        // Over the 64 KiB body limit: the JSON extractor refuses it before any handler code runs.
+        let pad = "x".repeat(100 * 1024);
+        let body =
+            serde_json::json!({"dataset": "staking", "q": "SELECT 1", "pad": pad}).to_string();
+        let resp = send(app(false), req("POST", "/api/sql/query", ct, &body)).await;
+        let (status, msg) = message_of(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!msg.contains("16384"), "{msg}");
+        assert!(
+            msg.to_lowercase().contains("length") || msg.to_lowercase().contains("limit"),
+            "{msg}"
+        );
     }
 
     /// The two seeded addresses are answered from the cache the single form fills; the third has
